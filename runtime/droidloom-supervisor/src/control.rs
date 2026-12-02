@@ -60,6 +60,9 @@ mod credential_prompt;
 #[path = "ui_mode.rs"]
 mod ui_mode;
 
+#[path = "battery_usage_job.rs"]
+mod battery_usage_job;
+
 #[path = "games_driver.rs"]
 mod games_driver;
 
@@ -437,6 +440,8 @@ struct ActiveCell {
     _fprintd_relay: Option<host_lock::Watch>,
     /// Answers Android's credential prompts with the host's screen lock.
     _credential_prompts: Option<host_lock::Watch>,
+    /// Выключает ежечасный сбор истории батареи «Настроек» Android.
+    _battery_usage_job: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -589,6 +594,7 @@ impl Daemon {
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
+            _battery_usage_job: battery_usage_job::start(&spec),
         });
         self.last_exit = None;
         Ok(ControlResponse {
