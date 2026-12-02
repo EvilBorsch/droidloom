@@ -310,7 +310,7 @@ fn drain(changes: &Async<OwnedFd>) {
     {}
 }
 
-async fn wait(stop: &Async<OwnedFd>, timeout: Duration) -> bool {
+pub(super) async fn wait(stop: &Async<OwnedFd>, timeout: Duration) -> bool {
     future::or(
         async {
             let _ = stop.readable().await;
