@@ -7,7 +7,7 @@ packages of one release (now release 49, `0.1.0-49`):
 | Package | Contents | Made from |
 |---|---|---|
 | `droidloom-runtime` | host programs, systemd units, polkit policy, cell template, notices | upstream's files, **programs built from this fork**, one udev rule of this packaging |
-| `droidloom-image` | Android vendor image and framework overrides | upstream's package; from `0.1.0-52+eb2` (now `52+eb3`) **`services.jar` and the system-server oat files built from this fork** ([below](#the-images-servicesjar)) |
+| `droidloom-image` | Android vendor image and framework overrides | upstream's package; from `0.1.0-52+eb2` (now `52+eb4`) **`services.jar` and the system-server oat files built from this fork** ([below](#the-images-servicesjar)) |
 | `droidloom-base` | AOSP `system`, `system_ext`, `product` images | upstream's package, files unchanged |
 
 Versions are `<upstream version>+ebN`, e.g. `0.1.0-49+eb2`; `N` grows with
@@ -43,8 +43,8 @@ named:
 | `52+eb4` | Android's display goes off once none of its windows has been shown for 30 s (no task, or all of them minimized or suspended by Denial), as when the host's displays go off; a shown window turns it on at once ([below](#010-52eb4)) | `d7e114e` |
 | `52+eb4` | Android's Doze is off: for each new `system_server`, once Android is ready, the supervisor runs `cmd deviceidle disable all` and checks that light and deep Doze are off ([below](#010-52eb4)) | `6923ca4` |
 
-Of Android itself only Droidloom's window policy, Java in `services.jar`, is
-changed; only that jar and the oat files compiled against it are rebuilt
+Of Android itself only Java in `services.jar` is changed (Droidloom's window
+policy and framework patches of `frameworks/base/services/`); only that jar and the oat files compiled against it are rebuilt
 ([below](#the-images-servicesjar)). The rest of `droidloom-image` and all of
 `droidloom-base` stay upstream's: a full image is an AOSP build of tens of
 gigabytes and hours (`docs/BUILDING.md`).
@@ -446,22 +446,24 @@ charging or not and Doze or not. Telegram keeps its process important
 while its own `NotificationsService` runs, as in the checks above; a
 Telegram process seen on 02.12 without that service went cached about
 2 minutes after the minimize, its uid was blocked (`APP_BACKGROUND`) and
-its connection closed, with Doze not active. An app that must keep its
-connection in the background needs to be exempt from battery
-optimization in Android, as on a phone without Google's push service.
+its connection closed, with Doze not active. Solved in the image: since
+`droidloom-image 0.1.0-52+eb4` a cell runs no `BACKGROUND` chain
+([below](#010-52eb4-image)).
 
 ## The image's services.jar
 
-Droidloom's window policy (`android/framework/droidloom-window-policy`) is
-Java compiled into `services.jar`, which `droidloom-image` ships in
-`/usr/lib/droidloom/runtime/framework/` with the system-server oat files in
-`framework/oat/arm64/`, all compiled against that jar and the pinned base.
-The fork changes it:
+Droidloom's window policy (`android/framework/droidloom-window-policy`) and
+the framework patches of `android/framework/` that change
+`frameworks/base/services/` are Java compiled into `services.jar`, which
+`droidloom-image` ships in `/usr/lib/droidloom/runtime/framework/` with the
+system-server oat files in `framework/oat/arm64/`, all compiled against that
+jar and the pinned base. The fork changes it:
 
 | Since | Change | Commit |
 |---|---|---|
 | image `eb2` | a task whose host window covers the display is fullscreen, not in multi-window mode, so apps such as Telegram show their tablet layout; Split View and floating windows stay freeform; when the display turns, a fullscreen task follows it | `7a6de33` |
 | image `eb3` | a task the host shows again goes right above home when it is below it, so a window shown without host focus, such as the second window of a Split View pair, is not left stopped behind home ([below](#010-52eb3-image)) | `6ed214e` |
+| image `eb4` | framework patch `0012`: an app keeps its network when its process goes to the background; a cell turns Android's `BACKGROUND` firewall chain off and an app's background state is no blocked reason ([below](#010-52eb4-image)) | `0959620` |
 
 Upstream's launch gives a task the windowing mode of the task in front: an
 app opened right after Android started was fullscreen, one opened over a
@@ -469,16 +471,20 @@ freeform app was freeform, and Telegram then showed one pane.
 
 ```sh
 EB_WORK=~/droidloom-fw/work tools/eb-build-system-server \
-    /usr/lib/droidloom/images/images ~/droidloom-fw/system-server-out 6ed214e
-tools/eb-build-debs --system-server ~/droidloom-fw/system-server-out eb3 droidloom-image
+    /usr/lib/droidloom/images/images ~/droidloom-fw/system-server-out 0959620
+tools/eb-build-debs --system-server ~/droidloom-fw/system-server-out eb4 droidloom-image
 ```
 
 `eb-build-system-server BASE OUT [REF]` takes the folder with the base's
 `system.img`, `system_ext.img` and `product.img` (`droidloom-base`'s, or the
 same files elsewhere) and checks them against the pinned hashes. It refuses
 a commit that does not contain the upstream release or that changes in
-`android/`, `Android.bp` or `device/` anything but the window policy's Java:
-everything else of the image is upstream's build and must still match it.
+`android/`, `Android.bp` or `device/` anything but the window policy's Java,
+the numbered patches of `android/framework/` and its README, and a patch
+there that changes `frameworks/base` outside `services/`: everything else
+of the image is upstream's build and must still match it. A new framework
+patch must also be listed in `tools/droidloom-update/src/android.rs`
+(`PATCHES`), which is outside these paths.
 It exports the commit with `git archive`, materializes the sparse AOSP tree
 of `android/manifest/m2-sparse-source-lock.json` once (227 projects, 30 GB
 in `EB_WORK/aosp-source`), links the base to `EB_WORK/base/images` and runs
@@ -544,6 +550,51 @@ Telegram was in front, the pair restored from its card after another
 window covered it and from Telegram's icon after it was minimized, the
 pair turned to portrait and back, one fullscreen app minimized and opened
 again, floating windows of the stacking layout.
+
+### 0.1.0-52+eb4 (image)
+
+`droidloom-image_0.1.0-52+eb4_arm64.deb`, 03.12.2026, SHA-256
+`bf66f41f85dde772c93eec4490747d69a522c51732c8fb7fed7563d681654923`, built from
+`0959620` by the commands above. Against `52+eb3`: framework patch
+`0012-droidloom-no-background-network-restriction.patch`
+(`android/framework/README.md`). NetworkPolicyManagerService always
+enables Android's `BACKGROUND` firewall chain: an app whose process is
+`TOP_SLEEPING` or lower (cached) and on no power allowlist loses its
+network, charging or not and Doze or not, and ConnectivityService destroys
+its sockets. system_server has no switch for it. ConnectivityService has a
+DeviceConfig kill switch (`tethering/background_firewall_chain = -1`), but
+it is read once when ConnectivityService starts, would take effect only at
+the next start of system_server, and leaves NetworkPolicyManager counting
+the app as blocked. Putting every app on the power allowlist would also
+exempt every app from app standby's job and alarm limits. In a cell the
+host owns power, as for Doze, so the patch makes Droidloom cells (the
+read-only product marker, as in `0011`) turn the chain off and stop
+counting an app's background state as a blocked reason, from the first
+system_server on and for every app, new installs too. App standby, Doze,
+battery saver and data saver keep their own rules.
+
+Checked on the OnePlus Pad 3 on 03.12.2026 with the runtime `52+eb4` and
+Denial 0.6.10-1+eb19 in the tablet presentation, Telegram
+(`org.telegram.messenger.web`, no Google services) minimized from the
+front, then `am make-uid-idle` every 30 s until its process was cached
+(`LAST`), then five minutes:
+
+- with `52+eb3`, on the charger: the chain is on (`BACKGROUND_MATCH`), once
+  cached Telegram's uid is blocked (`effective=APP_BACKGROUND`, its allow
+  bit gone) and it has no established connection for the five minutes;
+- with `52+eb4`, on the charger and with a battery simulated (`dumpsys
+  battery unplug`): no chain is on (on battery only `STANDBY`, which does
+  not hold Telegram), the uid is not blocked (`blocked=NONE`,
+  `effective=NONE`) and its TCP connections stay established for the five
+  minutes; the cached process is not frozen;
+- after `kill -9` of system_server in the running cell the chain is still
+  off.
+
+Power with the runtime `52+eb4` (Telegram shown, then minimized for 40 s,
+twice; on the charger, USB input minus battery charge): minimized
+3.86-3.88 W and 1.7-2.2 s of 25 of the big cores at 4.09 GHz, shown
+4.0-4.2 W, as with `52+eb3` (3.6-3.9 W and 1.8-2.0 s minimized): the
+saving of Android's display going off stays.
 
 ## Another upstream release
 
