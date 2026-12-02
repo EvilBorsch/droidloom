@@ -7,7 +7,7 @@ packages of one release (now release 49, `0.1.0-49`):
 | Package | Contents | Made from |
 |---|---|---|
 | `droidloom-runtime` | host programs, systemd units, polkit policy, cell template, notices | upstream's files, **programs built from this fork**, one udev rule of this packaging |
-| `droidloom-image` | Android vendor image and framework overrides | upstream's package; from `0.1.0-52+eb2` **`services.jar` and the system-server oat files built from this fork** ([below](#the-images-servicesjar)) |
+| `droidloom-image` | Android vendor image and framework overrides | upstream's package; from `0.1.0-52+eb2` (now `52+eb3`) **`services.jar` and the system-server oat files built from this fork** ([below](#the-images-servicesjar)) |
 | `droidloom-base` | AOSP `system`, `system_ext`, `product` images | upstream's package, files unchanged |
 
 Versions are `<upstream version>+ebN`, e.g. `0.1.0-49+eb2`; `N` grows with
@@ -461,6 +461,7 @@ The fork changes it:
 | Since | Change | Commit |
 |---|---|---|
 | image `eb2` | a task whose host window covers the display is fullscreen, not in multi-window mode, so apps such as Telegram show their tablet layout; Split View and floating windows stay freeform; when the display turns, a fullscreen task follows it | `7a6de33` |
+| image `eb3` | a task the host shows again goes right above home when it is below it, so a window shown without host focus, such as the second window of a Split View pair, is not left stopped behind home ([below](#010-52eb3-image)) | `6ed214e` |
 
 Upstream's launch gives a task the windowing mode of the task in front: an
 app opened right after Android started was fullscreen, one opened over a
@@ -468,8 +469,8 @@ freeform app was freeform, and Telegram then showed one pane.
 
 ```sh
 EB_WORK=~/droidloom-fw/work tools/eb-build-system-server \
-    /usr/lib/droidloom/images/images ~/droidloom-fw/system-server-out 7a6de33
-tools/eb-build-debs --system-server ~/droidloom-fw/system-server-out eb2 droidloom-image
+    /usr/lib/droidloom/images/images ~/droidloom-fw/system-server-out 6ed214e
+tools/eb-build-debs --system-server ~/droidloom-fw/system-server-out eb3 droidloom-image
 ```
 
 `eb-build-system-server BASE OUT [REF]` takes the folder with the base's
@@ -519,13 +520,30 @@ leaving it gives two panes again; the stacking layout makes floating
 windows freeform; a fullscreen task follows the tablet to portrait and
 back.
 
-Known, upstream's since `cff2499`: a Split View partner that was the app
-Recents was opened from stays stopped until it is touched. Recents
-suspends every window, and the backend hides their tasks
-(`setHostHidden`); Android moves the focused task it hides to the back,
-below the fullscreen home task. Restoring clears only the hidden flag, so
-the task stays occluded by home; host focus moves it to the front, which
-is why a touch shows it.
+### 0.1.0-52+eb3 (image)
+
+`droidloom-image_0.1.0-52+eb3_arm64.deb`, 03.12.2026, SHA-256
+`002c66c8211f75aafd9f4ef4304c92300ef980fd0e87e0c126161c2e1cefc050`, built from
+`6ed214e` by the commands above. Against `52+eb2`: since upstream's
+`cff2499` a minimized host window stops its task with the task-organizer
+force-hidden flag (`setHostHidden`), and Android moves a visible task it
+hides to the back, behind the fullscreen home task, so that home occludes
+it. Showing the window cleared only the flag; host focus moves a task to
+the front, but a window shown without it, such as the target of a Split
+View pair made in Recents from a window minimized while in front, stayed
+stopped behind home until it was touched. Now a shown task below home goes
+right above it, under every other task, so it covers none of the windows
+the host shows.
+
+Checked on the OnePlus Pad 3 on 03.12.2026 with the runtime `52+eb4` and
+Denial 0.6.10-1+eb19 in the tablet presentation: Telegram minimized from
+the front, then Android's Settings dropped on its card in Recents — with
+`52+eb2` Telegram stayed below home, stopped; with `52+eb3` both halves are
+visible and resumed without a touch. Also resumed: the pair made while
+Telegram was in front, the pair restored from its card after another
+window covered it and from Telegram's icon after it was minimized, the
+pair turned to portrait and back, one fullscreen app minimized and opened
+again, floating windows of the stacking layout.
 
 ## Another upstream release
 

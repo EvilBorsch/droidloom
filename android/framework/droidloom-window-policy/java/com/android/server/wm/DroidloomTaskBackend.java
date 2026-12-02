@@ -505,6 +505,13 @@ final class DroidloomTaskBackend {
      * A minimized host window stops its task, like leaving an app on a phone:
      * activities pause and stop, and stay stopped even if Android reorders tasks.
      * Restoring makes the task visible again; host focus brings it to the front.
+     *
+     * Android moves a visible task it hides to the back, behind home, so that
+     * home occludes it: the task that had the front when Denial's Recents
+     * suspended every window. Restored without host focus, as the second
+     * window of a Split View pair is, it would stay stopped behind home. It
+     * goes back just above home, below every other task, so it covers none of
+     * the windows the host shows.
      */
     private void setHostHidden(Task task, boolean hidden) {
         final int flag = TaskFragment.FLAG_FORCE_HIDDEN_FOR_TASK_ORG;
@@ -521,6 +528,13 @@ final class DroidloomTaskBackend {
         }
         chain.collect(task);
         task.setForceHidden(flag, hidden);
+        final Task root = task.getRootTask();
+        final TaskDisplayArea area = root.getDisplayArea();
+        final int home = area.mChildren.indexOf(area.getRootHomeTask());
+        if (!hidden && area.mChildren.indexOf(root) < home) {
+            // Removed first, the root task lands right above home.
+            area.positionChildAt(home, root, false /* includingParents */);
+        }
         if (transition != null) {
             transitions.requestStartTransition(transition, task, null /* remote */, null /* display */);
         }
