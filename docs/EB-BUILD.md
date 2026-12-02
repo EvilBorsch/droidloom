@@ -39,6 +39,7 @@ named:
 | `eb6` | `droidloomctl install` starts a stopped Droidloom as a launch does, and sets it up first where it never was (`start`'s `prepare`, which asks for an administrator through polkit); it names the app it installed or updated, from the launcher entry that is new or has a new `icon_key` (which carries the package's last update time); `--notify` follows the start, setup and install in one desktop notification that ends with that name or the reason it failed | `1019dad` |
 | `eb6` | not a program: the desktop entry `droidloom-install-apk.desktop` ([below](#the-apk-desktop-entry)) | `2822b9c` |
 | `eb7` | a task without a density of its own takes Android's 160 dpi per unit of output scale, not 230: one dp is one logical pixel of the host, so Android apps match GTK and Denial's shell at every scale (Denial eb19's one scale per display) | `66ef5ac` |
+| `52+eb3` | once Android is ready, Android's Settings lose the two receivers that set an hourly `RTC_WAKEUP` alarm for battery usage history, which woke the host from sleep ([below](#010-52eb3)) | `ad5a7eb` |
 
 Android itself (`droidloom-image`, `droidloom-base`) is not changed, so it is
 not rebuilt: that is an AOSP build of tens of gigabytes and hours
@@ -344,6 +345,31 @@ without Droidloom an install of an APK tries the start and ends with
 "start failed; see journalctl --user -u droidloom.service". It installs
 with `droidloom-image` and `droidloom-base` `0.1.0-49+eb1`. Not yet run on
 a device.
+
+### 0.1.0-52+eb3
+
+`droidloom-runtime_0.1.0-52+eb3_arm64.deb`, 02.12.2026, SHA-256
+`e7a52f1790b5e9195bcda46cbabb5a510d95a319f31631aea74707adc2d75b3e`: programs
+from `4eb3d4b78d4197f50a5878bb37e5c4bded47b9d1` (`52+eb1`'s `a0dd66c` +
+`ad5a7eb`, branch `eb/settings-battery-job`). New since `52+eb1`: once
+Android is ready, the supervisor disables the two receivers of Android's
+Settings that set an exact `RTC_WAKEUP` alarm at the top of every hour
+(`com.android.settings.battery.action.PERIODIC_JOB_UPDATE`, battery usage
+history) and stops Settings if that alarm is already pending; the alarm
+woke the host from sleep every hour. `eb-build-debs` verified it as for
+`eb6`.
+
+On the tablet with both receivers enabled again as root and Android
+restarted, the step had disabled them 11 s after the start and no such
+alarm was pending. It installs with `droidloom-image 0.1.0-52+eb1` and
+`droidloom-base 0.1.0-49+eb1`.
+
+`52+eb2` was a test build only: it also had `d7e114e` (branch
+`eb/android-display-visibility`, Android's display off while none of its
+windows is shown), which is not merged. Denial 0.6.10-1+eb18 in tablet
+mode keeps xdg `suspended` on a minimized window that the launcher shows
+again, so Droidloom never learns that the window is shown, and Android
+stayed asleep under a visible window.
 
 ## Another upstream release
 
