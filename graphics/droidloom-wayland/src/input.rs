@@ -69,10 +69,9 @@ impl DirectInput {
         self.requested = false;
     }
 
+    /// Повторяет и то же состояние: Android мог проснуться сам, при запуске
+    /// приложения, и тогда повторное «выключен» снова его усыпляет.
     pub fn set_power(&mut self, power: bool) -> Result<(), String> {
-        if self.power == Some(power) {
-            return Ok(());
-        }
         self.power = Some(power);
         if self.socket.is_some() {
             self.enqueue(encode_display_power(power))?;
