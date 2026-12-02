@@ -1,6 +1,9 @@
 /* Copyright 2026 Droidloom. SPDX-License-Identifier: GPL-3.0-or-later */
 package com.android.server.wm;
 
+import static android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM;
+import static android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN;
+import static android.view.WindowManager.TRANSIT_CHANGE;
 import static android.view.WindowManager.TRANSIT_TO_BACK;
 import static android.view.WindowManager.TRANSIT_TO_FRONT;
 import static android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
@@ -61,6 +64,7 @@ final class DroidloomTaskBackend {
     private Task mFocused;
     private final Runnable mReconcile = this::reconcile;
     private final Runnable mHealth = this::checkConnection;
+    private final Runnable mFitHostWindows = this::fitHostWindows;
 
     private static final class Snapshot {
         final Task token;
@@ -124,6 +128,15 @@ final class DroidloomTaskBackend {
             // The last one registered is asked first.
             service.mTaskSupervisor.getLaunchParamsController()
                     .registerModifier(this::hostBounds);
+            service.mRootWindowContainer.getDefaultDisplay().registerConfigurationChangeListener(
+                    new ConfigurationContainerListener() {
+                        @Override
+                        public void onMergedOverrideConfigurationChanged(Configuration merged) {
+                            // Called while the display's configuration changes.
+                            mWorker.removeCallbacks(mFitHostWindows);
+                            mWorker.post(mFitHostWindows);
+                        }
+                    });
         }
         schedule();
         mWorker.postDelayed(mHealth, 5000);
@@ -324,13 +337,8 @@ final class DroidloomTaskBackend {
                 case 2:
                     if (command[5] <= 0 || command[5] > 16384
                             || command[6] <= 0 || command[6] > 16384) return;
-                    final Rect bounds = new Rect(0, 0, (int) command[5], (int) command[6]);
-                    mHostBounds.put(task, bounds);
-                    if (task.getBounds().equals(bounds)) return;
-                    task.setResizeMode(ActivityInfo.RESIZE_MODE_RESIZEABLE);
-                    // Direct call in system_server: preserve ATMS's existing
-                    // Shell transition collection, configuration and surface crop.
-                    mService.resizeTask(task.mTaskId, bounds, 0 /* RESIZE_MODE_SYSTEM */);
+                    mHostBounds.put(task, new Rect(0, 0, (int) command[5], (int) command[6]));
+                    if (!fitHostWindow(task)) return;
                     break;
                 case 3:
                     mService.removeTask(task, "droidloom-host-close");
@@ -361,6 +369,72 @@ final class DroidloomTaskBackend {
             }
         }
         schedule();
+    }
+
+    /**
+     * Lays the task out as the host shows its window. A window that covers the
+     * whole display, as each window of Denial's full-screen layout does, is a
+     * fullscreen task, as a maximized Android window is on ChromeOS: the app is
+     * not in multi-window mode, so an app such as Telegram shows its tablet
+     * layout. A window beside another or floating on the desktop is a freeform
+     * task of the window's size. Neither change restarts the app; a new size
+     * relaunches only activities that do not handle it. Under mService.mGlobalLock.
+     *
+     * @return whether the task changed
+     */
+    private boolean fitHostWindow(Task task) {
+        final Rect bounds = mHostBounds.get(task);
+        final boolean covers = bounds.equals(task.getDisplayContent().getBounds());
+        final int mode = covers ? WINDOWING_MODE_FULLSCREEN : WINDOWING_MODE_FREEFORM;
+        if (task.getWindowingMode() == mode && (covers || task.getBounds().equals(bounds))) {
+            return false;
+        }
+        task.setResizeMode(ActivityInfo.RESIZE_MODE_RESIZEABLE);
+        // A fullscreen task fills the display whatever its requested bounds.
+        final Runnable change = () -> {
+            task.setWindowingMode(mode);
+            if (!covers) task.resize(bounds, 0 /* RESIZE_MODE_SYSTEM */, false /* preserveWindow */);
+        };
+        // One change for the mode and the size, collected as ATMS.resizeTask collects a resize.
+        final TransitionController transitions = mService.getTransitionController();
+        if (!transitions.isShellTransitionsEnabled()) {
+            change.run();
+            return true;
+        }
+        final Transition transition = new Transition(TRANSIT_CHANGE, 0 /* flags */,
+                transitions, mService.mWindowManager.mSyncEngine);
+        transitions.startCollectOrQueue(transition, deferred -> {
+            if (!task.isAttached()) {
+                transition.abort();
+                return;
+            }
+            final ActionChain chain = mService.mChainTracker.start("droidloom-host-window", transition);
+            transitions.requestStartTransition(transition, task, null /* remote */, null /* display */);
+            chain.collect(task);
+            change.run();
+            transition.setReady(task, true);
+            mService.mChainTracker.end();
+        });
+        return true;
+    }
+
+    /**
+     * Display 0 takes the size of the host's output, as when the tablet turns.
+     * A fullscreen task follows the display by itself until the host gives its
+     * window another size: the size the host gave before belongs to the old
+     * display. A freeform task the host already gave the new display's size
+     * becomes fullscreen.
+     */
+    private void fitHostWindows() {
+        boolean changed = false;
+        synchronized (mService.mGlobalLock) {
+            for (Task task : mHostBounds.keySet()) {
+                if (task.isAttached() && task.getWindowingMode() != WINDOWING_MODE_FULLSCREEN) {
+                    changed |= fitHostWindow(task);
+                }
+            }
+        }
+        if (changed) schedule();
     }
 
     /**
