@@ -7,7 +7,7 @@ packages of one release (now release 49, `0.1.0-49`):
 | Package | Contents | Made from |
 |---|---|---|
 | `droidloom-runtime` | host programs, systemd units, polkit policy, cell template, notices | upstream's files, **programs built from this fork**, one udev rule of this packaging |
-| `droidloom-image` | Android vendor image and framework overrides | upstream's package, files unchanged |
+| `droidloom-image` | Android vendor image and framework overrides | upstream's package; from `0.1.0-52+eb2` **`services.jar` and the system-server oat files built from this fork** ([below](#the-images-servicesjar)) |
 | `droidloom-base` | AOSP `system`, `system_ext`, `product` images | upstream's package, files unchanged |
 
 Versions are `<upstream version>+ebN`, e.g. `0.1.0-49+eb2`; `N` grows with
@@ -41,9 +41,11 @@ named:
 | `eb7` | a task without a density of its own takes Android's 160 dpi per unit of output scale, not 230: one dp is one logical pixel of the host, so Android apps match GTK and Denial's shell at every scale (Denial eb19's one scale per display) | `66ef5ac` |
 | `52+eb3` | once Android is ready, Android's Settings lose the two receivers that set an hourly `RTC_WAKEUP` alarm for battery usage history, which woke the host from sleep ([below](#010-52eb3)) | `ad5a7eb` |
 
-Android itself (`droidloom-image`, `droidloom-base`) is not changed, so it is
-not rebuilt: that is an AOSP build of tens of gigabytes and hours
-(`docs/BUILDING.md`).
+Of Android itself only Droidloom's window policy, Java in `services.jar`, is
+changed; only that jar and the oat files compiled against it are rebuilt
+([below](#the-images-servicesjar)). The rest of `droidloom-image` and all of
+`droidloom-base` stay upstream's: a full image is an AOSP build of tens of
+gigabytes and hours (`docs/BUILDING.md`).
 
 The tools below are on branch `eb/ubuntu-packaging`, which is based on
 `eb/unshare-util-linux-2.41`:
@@ -370,6 +372,83 @@ windows is shown), which is not merged. Denial 0.6.10-1+eb18 in tablet
 mode keeps xdg `suspended` on a minimized window that the launcher shows
 again, so Droidloom never learns that the window is shown, and Android
 stayed asleep under a visible window.
+
+## The image's services.jar
+
+Droidloom's window policy (`android/framework/droidloom-window-policy`) is
+Java compiled into `services.jar`, which `droidloom-image` ships in
+`/usr/lib/droidloom/runtime/framework/` with the system-server oat files in
+`framework/oat/arm64/`, all compiled against that jar and the pinned base.
+The fork changes it:
+
+| Since | Change | Commit |
+|---|---|---|
+| image `eb2` | a task whose host window covers the display is fullscreen, not in multi-window mode, so apps such as Telegram show their tablet layout; Split View and floating windows stay freeform; when the display turns, a fullscreen task follows it | `7a6de33` |
+
+Upstream's launch gives a task the windowing mode of the task in front: an
+app opened right after Android started was fullscreen, one opened over a
+freeform app was freeform, and Telegram then showed one pane.
+
+```sh
+EB_WORK=~/droidloom-fw/work tools/eb-build-system-server \
+    /usr/lib/droidloom/images/images ~/droidloom-fw/system-server-out 7a6de33
+tools/eb-build-debs --system-server ~/droidloom-fw/system-server-out eb2 droidloom-image
+```
+
+`eb-build-system-server BASE OUT [REF]` takes the folder with the base's
+`system.img`, `system_ext.img` and `product.img` (`droidloom-base`'s, or the
+same files elsewhere) and checks them against the pinned hashes. It refuses
+a commit that does not contain the upstream release or that changes in
+`android/`, `Android.bp` or `device/` anything but the window policy's Java:
+everything else of the image is upstream's build and must still match it.
+It exports the commit with `git archive`, materializes the sparse AOSP tree
+of `android/manifest/m2-sparse-source-lock.json` once (227 projects, 30 GB
+in `EB_WORK/aosp-source`), links the base to `EB_WORK/base/images` and runs
+`droidloom-update system-server-build`, which
+
+- prepares the inputs as upstream's Android build does (the base's system
+  extracted, `framework-res.apk`, the Mesa source, the native bridge's
+  checkout: Soong reads its blueprints even for arm64);
+- builds the Soong targets `services` and `dex2oat` (the host's
+  `dex2oat64`) with the image build's source projection;
+- compiles the system-server jars against the base as upstream's package
+  build stages them (`system_server::stage`).
+
+The first build takes about 40 minutes with 12 jobs and leaves 9 GB of
+Soong output in `EB_WORK/android-out`; a rebuild after a change of the
+Java takes about 6 minutes. The output is `root/` with `services.jar` and
+the 169 files of `oat/arm64/` at their paths in the package, and
+`source-commit`, `source-date`, `source-changes`, `BUILD-INFO.txt`.
+
+`eb-build-debs --system-server` requires exactly upstream's `services.jar`
+and oat file paths in `root/`, puts them in with upstream's modes and
+names the commit in `copyright`, `changelog.Debian.gz` and the description.
+Its check then reports, for example, "78 files and links identical to
+droidloom-image upstream, 170 replaced".
+
+Checked on 02.12.2026: built from `a0dd66c` (upstream release 52 without
+changes to Android), the tool gives upstream's `services.jar` and 165 of
+the 170 files byte for byte. The other five are ART app images (`*.art`),
+which differ between any two builds of the same commit too; ART checks
+them against their `.odex` when it loads them.
+
+`droidloom-image 0.1.0-52+eb2` (SHA-256 `856bc29dce0d6eb563f1c7128f66aa267383d9bc4c179b2652cb9fe604fd840f`)
+is built from `7a6de33` by the commands above. Checked on the OnePlus Pad 3
+on 02.12.2026 with the runtime's test build `52+eb2` (above) and Denial
+0.6.10-1+eb19 in the tablet presentation: Telegram, F-Droid and Android's
+Settings open fullscreen, Telegram with two panes and text input; Split
+View of two apps makes both freeform halves (Telegram with one pane) and
+leaving it gives two panes again; the stacking layout makes floating
+windows freeform; a fullscreen task follows the tablet to portrait and
+back.
+
+Known, upstream's since `cff2499`: a Split View partner that was the app
+Recents was opened from stays stopped until it is touched. Recents
+suspends every window, and the backend hides their tasks
+(`setHostHidden`); Android moves the focused task it hides to the back,
+below the fullscreen home task. Restoring clears only the hidden flag, so
+the task stays occluded by home; host focus moves it to the front, which
+is why a touch shows it.
 
 ## Another upstream release
 

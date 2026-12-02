@@ -1,18 +1,22 @@
 #!/bin/bash
 # Builds Droidloom's .deb packages for the arm64 erhai Ubuntu distribution from the
 # pinned upstream Arch Linux ARM packages (packaging/eb-ubuntu/upstream.lock).
-# droidloom-image and droidloom-base are repacked with their files unchanged;
-# droidloom-runtime gets upstream's files with its programs replaced by the ones
-# tools/eb-build-runtime built from this fork. pacman's metadata and hooks are
+# droidloom-base is repacked with its files unchanged; droidloom-runtime gets
+# upstream's files with its programs replaced by the ones tools/eb-build-runtime
+# built from this fork; droidloom-image is repacked unchanged or, with
+# --system-server, gets services.jar and the system-server oat files
+# tools/eb-build-system-server built from this fork. pacman's metadata and hooks are
 # replaced by Debian control files and maintainer scripts. A package can add
 # files of this packaging's own, the tree packaging/eb-ubuntu/debian/PACKAGE/added
 # (droidloom-runtime: a udev rule). Each .deb is then checked file by file
 # against upstream's .MTREE. (EvilBorsch fork; see docs/EB-BUILD.md.)
 #
-#   eb-build-debs [--host DIR] EB [PACKAGE...]
+#   eb-build-debs [--host DIR] [--system-server DIR] EB [PACKAGE...]
 #     EB       our packaging revision: eb2 -> 0.1.0-49+eb2
 #     PACKAGE  droidloom-runtime, droidloom-image, droidloom-base (default: all)
 #     --host   output directory of tools/eb-build-runtime; needed for the runtime
+#     --system-server  output directory of tools/eb-build-system-server, for an
+#              image with this fork's services.jar
 #
 # Runs as an ordinary user (dpkg-deb --root-owner-group; no sudo).
 # Environment: PKGS  upstream .pkg.tar.zst files (downloaded there when missing)
@@ -28,13 +32,13 @@ umask 022
 here=$(cd "$(dirname "$0")/../packaging/eb-ubuntu" && pwd)
 . "$here/upstream.lock"
 die() { echo "$*" >&2; exit 1; }
-HOST=
-if [ "${1:-}" = --host ]; then
-	[ $# -ge 2 ] || die "--host needs a directory"
-	HOST=$(realpath -- "$2")
+HOST= SYSTEM_SERVER=
+while [ "${1:-}" = --host ] || [ "${1:-}" = --system-server ]; do
+	[ $# -ge 2 ] || die "$1 needs a directory"
+	if [ "$1" = --host ]; then HOST=$(realpath -- "$2"); else SYSTEM_SERVER=$(realpath -- "$2"); fi
 	shift 2
-fi
-[ $# -ge 1 ] || die "usage: $0 [--host DIR] EB [PACKAGE...]"
+done
+[ $# -ge 1 ] || die "usage: $0 [--host DIR] [--system-server DIR] EB [PACKAGE...]"
 EB=$1
 shift
 PACKAGES=("$@")
@@ -63,8 +67,17 @@ if printf '%s\n' "${PACKAGES[@]}" | grep -qx droidloom-runtime; then
 	done
 	grep -qx "upstream: Droidloom $V-$R, commit $DROIDLOOM_COMMIT" "$HOST/BUILD-INFO.txt" \
 		|| die "$HOST was built for another upstream release than $V-$R"
-	HOST_COMMIT=$(cat "$HOST/source-commit")
-	[[ "$HOST_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "$HOST/source-commit is not a commit"
+	[[ "$(cat "$HOST/source-commit")" =~ ^[0-9a-f]{40}$ ]] || die "$HOST/source-commit is not a commit"
+fi
+# The image's services.jar: what tools/eb-build-system-server built, for this release.
+if [ -n "$SYSTEM_SERVER" ]; then
+	printf '%s\n' "${PACKAGES[@]}" | grep -qx droidloom-image || die "--system-server is for droidloom-image"
+	for f in root source-commit source-date source-changes BUILD-INFO.txt; do
+		[ -e "$SYSTEM_SERVER/$f" ] || die "$SYSTEM_SERVER is not an output of tools/eb-build-system-server (no $f)"
+	done
+	grep -qx "upstream: Droidloom $V-$R, commit $DROIDLOOM_COMMIT" "$SYSTEM_SERVER/BUILD-INFO.txt" \
+		|| die "$SYSTEM_SERVER was built for another upstream release than $V-$R"
+	[[ "$(cat "$SYSTEM_SERVER/source-commit")" =~ ^[0-9a-f]{40}$ ]] || die "$SYSTEM_SERVER/source-commit is not a commit"
 fi
 mkdir -p "$PKGS" "$OUT" "$WORK"
 
@@ -126,10 +139,26 @@ $(diff <(echo "$theirs") <(echo "$ours") || :)"
 	done <<< "$ours"
 }
 
+# Puts services.jar and the system-server oat files from $SYSTEM_SERVER into
+# the staged image $1 (upstream's files), with upstream's modes. They replace
+# exactly upstream's: the oat files of every jar compiled against services.jar
+# go together with it, so no stale one stays behind.
+replace_system_server() {
+	local st=$1 ours theirs path
+	local framework=usr/lib/droidloom/runtime/framework
+	theirs=$(cd "$st" && { echo "$framework/services.jar"; find "$framework/oat" -type f; } | sort)
+	ours=$(cd "$SYSTEM_SERVER/root" && find . -type f -printf '%P\n' | sort)
+	[ "$theirs" = "$ours" ] || die "upstream's services.jar and oat files and those in $SYSTEM_SERVER/root differ:
+$(diff <(echo "$theirs") <(echo "$ours") || :)"
+	while read -r path; do
+		install -m "$(stat -c %a "$st/$path")" "$SYSTEM_SERVER/root/$path" "$st/$path"
+	done <<< "$ours"
+}
+
 # build PACKAGE UPSTREAM_FILE DEB_VERSION
 build() {
 	local pkg=$1 upstream="$PKGS/$2" version=$3 st="$WORK/$1" deb origin epoch
-	local added="$here/debian/$1/added" path
+	local added="$here/debian/$1/added" path from= from_commit= what= how=
 	local -a added_files=() verify_options=()
 	deb="$OUT/${pkg}_${version}_arm64.deb"
 	$check guard "$upstream"
@@ -142,9 +171,16 @@ build() {
 	LIBC=
 	if [ "$pkg" = droidloom-runtime ]; then
 		replace_programs "$st" "$upstream"
+		from=$HOST what='its programs built for' how='Ubuntu 26.04 arm64 from'
+	elif [ "$pkg" = droidloom-image ] && [ -n "$SYSTEM_SERVER" ]; then
+		replace_system_server "$st"
+		from=$SYSTEM_SERVER what='services.jar and its system-server oat files' how='built from'
+	fi
+	if [ -n "$from" ]; then
 		origin=REBUILT
+		from_commit=$(cat "$from/source-commit")
 		# File times are clamped to the later of upstream's build and our commit.
-		[ "$(cat "$HOST/source-date")" -le "$epoch" ] || epoch=$(cat "$HOST/source-date")
+		[ "$(cat "$from/source-date")" -le "$epoch" ] || epoch=$(cat "$from/source-date")
 	else
 		origin=REPACK
 	fi
@@ -165,24 +201,27 @@ build() {
 		mv "$st/usr/share/licenses/$pkg" "$st/usr/share/doc/$pkg/licenses"
 		rmdir "$st/usr/share/licenses"
 	fi
-	# copyright.in has lines for repacked (@REPACK@) and rebuilt (@REBUILT@) packages.
-	sed -e "/^@$( [ $origin = REPACK ] && echo REBUILT || echo REPACK )@/d" -e "s/^@$origin@//" \
+	# copyright.in and control.in have lines for repacked (@REPACK@) and rebuilt
+	# (@REBUILT@) packages, and for one rebuilt package only (@REBUILT-PACKAGE@).
+	local -a markers=(-e "/^@$( [ $origin = REPACK ] && echo REBUILT || echo REPACK )[@-]/d"
+		-e "s/^@$origin@//" -e "s/^@$origin-$pkg@//" -e "/^@$origin-[a-z-]*@/d")
+	sed "${markers[@]}" \
 		-e "s|@PACKAGE@|$pkg|g" -e "s|@PKGVER@|$V|g" -e "s|@PKGREL@|$R|g" \
-		-e "s|@COMMIT@|$DROIDLOOM_COMMIT|g" -e "s|@HOST_COMMIT@|${HOST_COMMIT:-}|g" \
+		-e "s|@COMMIT@|$DROIDLOOM_COMMIT|g" -e "s|@HOST_COMMIT@|$from_commit|g" \
 		"$here/debian/common/copyright.in" > "$st/usr/share/doc/$pkg/copyright"
 	if [ $origin = REBUILT ]; then
 		{
 			printf '%s (%s) resolute; urgency=medium\n\n' "$pkg" "$version"
-			printf '  * Upstream %s %s with its programs built for\n' "$pkg" "$(pkginfo "$2" pkgver)"
-			printf '    Ubuntu 26.04 arm64 from https://github.com/EvilBorsch/droidloom\n'
-			printf '    commit %s,\n' "$HOST_COMMIT"
+			printf '  * Upstream %s %s with %s\n' "$pkg" "$(pkginfo "$2" pkgver)" "$what"
+			printf '    %s https://github.com/EvilBorsch/droidloom\n' "$how"
+			printf '    commit %s,\n' "$from_commit"
 			printf '    upstream commit %s with:\n' "$DROIDLOOM_COMMIT"
-			tac "$HOST/source-changes" | sed 's/^/    - /'
+			tac "$from/source-changes" | sed 's/^/    - /'
 			printf '  * All other files repacked unchanged.\n'
 			[ ${#added_files[@]} -eq 0 ] || printf '  * Added by this packaging: /%s\n' "${added_files[@]}"
 			printf '\n'
 			printf ' -- EvilBorsch <44337169+EvilBorsch@users.noreply.github.com>  %s\n' \
-				"$(date -R -u -d "@$(cat "$HOST/source-date")")"
+				"$(date -R -u -d "@$(cat "$from/source-date")")"
 		} | gzip -9n > "$st/usr/share/doc/$pkg/changelog.Debian.gz"
 	else
 		printf '%s (%s) resolute; urgency=medium\n\n  * Repack of upstream %s %s, files unchanged.\n\n -- EvilBorsch <44337169+EvilBorsch@users.noreply.github.com>  %s\n' \
@@ -190,9 +229,9 @@ build() {
 			"$(date -R -u -d "@$(pkginfo "$2" builddate)")" | gzip -9n > "$st/usr/share/doc/$pkg/changelog.Debian.gz"
 	fi
 	if [ -f "$here/debian/$pkg/README.Debian" ]; then
-		if [ $origin = REBUILT ]; then tac "$HOST/source-changes" | sed 's/^/    /'; fi > "$WORK/changes.txt"
+		if [ $origin = REBUILT ]; then tac "$from/source-changes" | sed 's/^/    /'; fi > "$WORK/changes.txt"
 		sed -e "s|@PKGVER@|$V|g" -e "s|@PKGREL@|$R|g" -e "s|@COMMIT@|$DROIDLOOM_COMMIT|g" \
-			-e "s|@HOST_COMMIT@|${HOST_COMMIT:-}|g" \
+			-e "s|@HOST_COMMIT@|$from_commit|g" \
 			-e "/^@HOST_CHANGES@\$/{r $WORK/changes.txt" -e 'd}' \
 			"$here/debian/$pkg/README.Debian" > "$st/usr/share/doc/$pkg/README.Debian"
 		chmod 0644 "$st/usr/share/doc/$pkg/README.Debian"
@@ -204,10 +243,10 @@ build() {
 	local size
 	size=$(find "$st" -path "$st/DEBIAN" -prune -o \( -type f -o -type l \) -printf '%s\n' \
 		| awk '{s += int(($1 + 1023) / 1024)} END {print s + 0}')
-	sed -e "s|@DEB_VERSION@|$version|g" -e "s|@INSTALLED_SIZE@|$size|g" \
+	sed "${markers[@]}" -e "s|@DEB_VERSION@|$version|g" -e "s|@INSTALLED_SIZE@|$size|g" \
 		-e "s|@PKGVER@|$V|g" -e "s|@PKGREL@|$R|g" -e "s|@NEXT_PKGREL@|$((R + 1))|g" \
 		-e "s|@BASE_PKGVER@|$BV|g" -e "s|@BASE_PKGREL@|$BR|g" -e "s|@BASE_NEXT_PKGREL@|$((BR + 1))|g" \
-		-e "s|@COMMIT@|$DROIDLOOM_COMMIT|g" -e "s|@HOST_COMMIT@|${HOST_COMMIT:-}|g" -e "s|@LIBC_VERSION@|$LIBC|g" \
+		-e "s|@COMMIT@|$DROIDLOOM_COMMIT|g" -e "s|@HOST_COMMIT@|$from_commit|g" -e "s|@LIBC_VERSION@|$LIBC|g" \
 		"$here/debian/$pkg/control.in" > "$st/DEBIAN/control"
 	! grep -q '@[A-Z_]*@' "$st/DEBIAN/control" || die "$pkg: unfilled placeholder in control"
 	if [ "$pkg" = droidloom-runtime ]; then
@@ -230,7 +269,7 @@ build() {
 	SOURCE_DATE_EPOCH=$epoch \
 		dpkg-deb --root-owner-group -Zzstd -z19 --threads-max="$THREADS" --build "$st" "$deb"
 	rm -rf "$st"
-	[ $origin != REBUILT ] || verify_options+=(--replaced "$HOST/root")
+	[ $origin != REBUILT ] || verify_options+=(--replaced "$from/root")
 	$check verify "$upstream" "$deb" "${verify_options[@]}"
 	(cd "$OUT" && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
 	dpkg-deb --field "$deb" Package Version Installed-Size Depends

@@ -84,6 +84,19 @@ enum Action {
         #[arg(long)]
         surfaceflinger_only: bool,
     },
+    /// Compile services.jar and the host dex2oat in a workspace holding a
+    /// materialized aosp-source and the pinned base in base/images, then
+    /// precompile the system-server jars against that base as a package build
+    /// stages them. Stages `framework/services.jar` and `framework/oat` under
+    /// the destination, for an image whose only change is the framework's Java.
+    SystemServerBuild {
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long, default_value = "droidloom_arm64", value_parser = ["droidloom_x86_64", "droidloom_arm64"])]
+        product: String,
+    },
     /// Compile the audio HAL APEX and client library in a prepared Android workspace.
     AudioBuild {
         #[arg(long)]
@@ -279,11 +292,14 @@ fn execute(args: Args) -> Result<()> {
     let product = match &args.command {
         Some(Action::AndroidBuild { product, .. })
         | Some(Action::AudioBuild { product, .. })
-        | Some(Action::FrameworkBuild { product, .. }) => product.as_str(),
+        | Some(Action::FrameworkBuild { product, .. })
+        | Some(Action::SystemServerBuild { product, .. }) => product.as_str(),
         _ => "droidloom_x86_64",
     };
     let prepared_work = match &args.command {
-        Some(Action::AndroidBuild { work, .. }) => Some(work.canonicalize()?),
+        Some(Action::AndroidBuild { work, .. }) | Some(Action::SystemServerBuild { work, .. }) => {
+            Some(work.canonicalize()?)
+        }
         Some(Action::NativeBridgeBuild {
             work: Some(work), ..
         })
@@ -311,6 +327,9 @@ fn execute(args: Args) -> Result<()> {
         return fail(
             "framework-build requires an already prepared workspace containing aosp-source",
         );
+    }
+    if matches!(args.command, Some(Action::SystemServerBuild { .. })) && !source.is_dir() {
+        return fail("system-server-build requires a workspace containing aosp-source");
     }
     if matches!(args.command, Some(Action::Plan)) {
         println!(
@@ -387,6 +406,49 @@ fn execute(args: Args) -> Result<()> {
             &["services", "libinputflinger"]
         };
         return android::build_targets(&repo, &source, &out, &work, &work, product, jobs, targets);
+    }
+    if let Some(Action::SystemServerBuild { destination, .. }) = &args.command {
+        let arch = if product == "droidloom_arm64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        // The inputs of an Android build: the pinned base, its system extracted.
+        let base = assemble::prepare_inputs(&repo, &work, arch)?;
+        assemble::prepare_mesa(&repo, &work, &work, &assemble::source_lock(&repo, arch))?;
+        // Soong reads the native bridge's blueprints even for a product that does
+        // not build it; other workspaces have its checkout from an x86_64 build.
+        native_bridge::prepare_source(&repo, &source)?;
+        android::build_targets(
+            &repo,
+            &source,
+            &out,
+            &work,
+            &work,
+            product,
+            jobs,
+            android::SYSTEM_SERVER_TARGETS,
+        )?;
+        let services = out
+            .join("target/product")
+            .join(product)
+            .join("system/framework/services.jar");
+        let scratch = tempfile::Builder::new()
+            .prefix("system-server-")
+            .tempdir_in(&work)?;
+        system_server::stage(
+            &base,
+            &services,
+            &out.join("host/linux-x86/bin"),
+            scratch.path(),
+            &destination.join("framework/oat"),
+        )?;
+        copy(&services, &destination.join("framework/services.jar"))?;
+        println!(
+            "Staged services.jar and its system-server oat files in {}",
+            destination.display()
+        );
+        return Ok(());
     }
     if matches!(args.command, Some(Action::AudioBuild { .. })) {
         return android::build_targets(
