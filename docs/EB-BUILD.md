@@ -40,6 +40,8 @@ named:
 | `eb6` | not a program: the desktop entry `droidloom-install-apk.desktop` ([below](#the-apk-desktop-entry)) | `2822b9c` |
 | `eb7` | a task without a density of its own takes Android's 160 dpi per unit of output scale, not 230: one dp is one logical pixel of the host, so Android apps match GTK and Denial's shell at every scale (Denial eb19's one scale per display) | `66ef5ac` |
 | `52+eb3` | once Android is ready, Android's Settings lose the two receivers that set an hourly `RTC_WAKEUP` alarm for battery usage history, which woke the host from sleep ([below](#010-52eb3)) | `ad5a7eb` |
+| `52+eb4` | Android's display goes off once none of its windows has been shown for 30 s (no task, or all of them minimized or suspended by Denial), as when the host's displays go off; a shown window turns it on at once ([below](#010-52eb4)) | `d7e114e` |
+| `52+eb4` | Android's Doze is off: for each new `system_server`, once Android is ready, the supervisor runs `cmd deviceidle disable all` and checks that light and deep Doze are off ([below](#010-52eb4)) | `6923ca4` |
 
 Of Android itself only Droidloom's window policy, Java in `services.jar`, is
 changed; only that jar and the oat files compiled against it are rebuilt
@@ -368,10 +370,85 @@ alarm was pending. It installs with `droidloom-image 0.1.0-52+eb1` and
 
 `52+eb2` was a test build only: it also had `d7e114e` (branch
 `eb/android-display-visibility`, Android's display off while none of its
-windows is shown), which is not merged. Denial 0.6.10-1+eb18 in tablet
-mode keeps xdg `suspended` on a minimized window that the launcher shows
-again, so Droidloom never learns that the window is shown, and Android
-stayed asleep under a visible window.
+windows is shown). Denial 0.6.10-1+eb18 in tablet mode keeps xdg
+`suspended` on a minimized window that the launcher shows again, so
+Droidloom never learns that the window is shown, and Android stayed asleep
+under a visible window; Denial 0.6.10-1+eb19 fixes that, and `52+eb4`
+has `d7e114e`.
+
+### 0.1.0-52+eb4
+
+`droidloom-runtime_0.1.0-52+eb4_arm64.deb`, 03.12.2026, SHA-256
+`9c853ef7e46d20ec10d817a70cf473f6d7b800289d931c7676cef19eb77b5e8f`: programs
+from `010e8994842a0bda1126bfcce953fa123fd0f0c6` (`52+eb3`'s `4eb3d4b` +
+`d7e114e`, branch `eb/android-display-visibility`, + `6923ca4`, branch
+`eb/no-android-doze`; the image's `7a6de33` changes no program). New since
+`52+eb3`:
+
+- `droidloom-wayland` tells Android its display is off once no Android
+  window has been shown for 30 s, as when the host's displays go off, and on
+  again as soon as one is shown. With every Android window hidden,
+  SurfaceFlinger and the apps no longer draw in the background and their
+  real-time threads no longer hold the big cores at 4.09 GHz.
+- Android's Doze is off. With Android's display off and not charging,
+  `DeviceIdleController` would doze under a working host and cut the
+  network of every app outside its allowlists. Before `d7e114e`, Android's
+  display went off only with the host's, and a sleeping host freezes
+  Android whole, so Doze saves nothing in a cell. The image enables Doze
+  (`config_enableAutoPowerModes` in the vendor overlay
+  `DroidloomFrameworkDisplayOverlay`), and every `system_server` reads it
+  again, so the supervisor turns it off for each new `system_server` (it
+  notices one by its new framework control socket, as the host lock watch
+  does). A runtime step, not a changed overlay: the overlay is inside
+  `vendor.raw.img`, whose rebuild is a vendor image build, and the policy
+  belongs to the host side that makes Android's display go off.
+
+`eb-build-debs` verified it as for `eb6`; the programs are bit-identical to
+a test build from `cbab0ab` (the same two branches on `52+eb3`'s
+`3b76e49`). It installs with `droidloom-image 0.1.0-52+eb2` or later and
+`droidloom-base 0.1.0-49+eb1`.
+
+Checked on the OnePlus Pad 3 on 02.12.2026 and 03.12.2026, with Denial
+0.6.10-1+eb19 in the tablet presentation, Telegram (`org.telegram.messenger.web`,
+no Google services, so it keeps its own connection) fullscreen, then
+minimized, with a battery simulated (`dumpsys battery unplug`) and Doze
+stepped (`dumpsys deviceidle step light`, `step deep`):
+
+- with `52+eb4`, 40 s after the minimize Android's display is off
+  (`mWakefulness=Asleep`), Doze stays `ACTIVE` (`mLightEnabled=false
+  mDeepEnabled=false`), of the BPF chains only `STANDBY` and
+  `BACKGROUND` are on,
+  Telegram's uid is not blocked (`effective=NONE`) and its TCP connection
+  to port 443 stays established for the next 2 minutes (twice);
+- control on the same package with Doze enabled again (`cmd deviceidle
+  enable all`, as the image has it): the steps reach deep `IDLE`, netpolicy
+  reports `Device idle: true`, the `DOZABLE` chain is on, Telegram's uid
+  is blocked (`effective=DOZE`) and 2 minutes later it has no established
+  connection;
+- after `kill -9` of `system_server` in the running cell the new
+  `system_server` started with Doze on, and the step had turned it off
+  5 s after the kill.
+
+Power (Telegram shown, then minimized for 40 s, twice; on the charger,
+power = USB input minus battery charge; host display on): with `52+eb4`
+minimized Android is `Asleep`, the system draws 3.6-3.9 W, and the big
+cores spend 1.8-2.0 s of 25 at 4.09 GHz; shown, 4.5 W in the quiet round.
+With `52+eb3` (no `d7e114e`) minimized Telegram kept Android `Awake` at
+3.90-3.95 W with 15-18 s of 25 at 4.09 GHz. Turning Doze off keeps that
+saving: the earlier test build `52+eb2` (the same display change, Doze
+left on) measured 3.67-3.69 W and 1.6-1.8 s. A shown window wakes Android
+within 1.5 s.
+
+Not solved by this: Android here always runs its `BACKGROUND` firewall
+chain, which takes the network from any app whose process state is
+`TOP_SLEEPING` or lower (cached) and that is on no power allowlist,
+charging or not and Doze or not. Telegram keeps its process important
+while its own `NotificationsService` runs, as in the checks above; a
+Telegram process seen on 02.12 without that service went cached about
+2 minutes after the minimize, its uid was blocked (`APP_BACKGROUND`) and
+its connection closed, with Doze not active. An app that must keep its
+connection in the background needs to be exempt from battery
+optimization in Android, as on a phone without Google's push service.
 
 ## The image's services.jar
 
