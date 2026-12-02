@@ -419,6 +419,10 @@ const PATCHES: &[(&str, &str)] = &[
         "frameworks/base",
         "android/framework/0011-droidloom-no-boot-brightness-override.patch",
     ),
+    (
+        "frameworks/base",
+        "android/framework/0012-droidloom-no-background-network-restriction.patch",
+    ),
 ];
 #[derive(Serialize, Deserialize)]
 struct Original {
