@@ -63,6 +63,9 @@ mod ui_mode;
 #[path = "battery_usage_job.rs"]
 mod battery_usage_job;
 
+#[path = "android_doze.rs"]
+mod android_doze;
+
 #[path = "games_driver.rs"]
 mod games_driver;
 
@@ -442,6 +445,8 @@ struct ActiveCell {
     _credential_prompts: Option<host_lock::Watch>,
     /// Выключает ежечасный сбор истории батареи «Настроек» Android.
     _battery_usage_job: Option<host_lock::Watch>,
+    /// Выключает Doze Android: питанием управляет хост.
+    _android_doze: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -595,6 +600,7 @@ impl Daemon {
             _fprintd_relay: fprintd_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
             _battery_usage_job: battery_usage_job::start(&spec),
+            _android_doze: android_doze::start(&spec),
         });
         self.last_exit = None;
         Ok(ControlResponse {
@@ -1872,6 +1878,20 @@ fn android_user_state(init_pid: u32) -> Result<Option<Vec<u8>>, ControlError> {
         .output()
         .map_err(|source| io_error("read Android user 0's state", source))?;
     Ok(output.status.success().then_some(output.stdout))
+}
+
+/// Команда Android от root в ячейке, с выводом; не дольше 10 с.
+fn run_in_cell(init: u32, args: &[&str]) -> Result<String, ControlError> {
+    let mut command = droidloom_cpu_placement::command("/usr/bin/timeout");
+    command
+        .args(["--kill-after=1s", "10s", "/usr/bin/nsenter", "--target"])
+        .arg(init.to_string())
+        .args([
+            "--mount", "--uts", "--ipc", "--net", "--pid", "--cgroup", "--root", "--wd", "--env",
+            "--",
+        ])
+        .args(args);
+    diagnostics::capture_with_stdin(&mut command, std::process::Stdio::null())
 }
 
 fn android_properties(init_pid: u32) -> Result<Option<Vec<u8>>, ControlError> {
