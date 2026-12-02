@@ -71,6 +71,9 @@ pub const TASK_BACKEND_TARGETS: &[&str] = &[
     "libdroidloom_denial_protocol",
     "libdroidloom_transport",
 ];
+// services.jar and the host compiler of the system-server oat files, for an
+// image whose only change is the framework's Java (system-server-build).
+pub const SYSTEM_SERVER_TARGETS: &[&str] = &["services", "dex2oat"];
 // These APEX components are installed by Droidloom's compatibility projection.
 // Request their compiled outputs, without asking AOSP to install them into system.
 pub fn apex_output(name: &str) -> Option<&'static str> {
@@ -821,7 +824,8 @@ pub fn build_targets(
     // artifact. Keep existing translator development provenance intact.
     let framework_only = targets == ["services", "libinputflinger"]
         || targets == ["surfaceflinger"]
-        || targets == TASK_BACKEND_TARGETS;
+        || targets == TASK_BACKEND_TARGETS
+        || targets == SYSTEM_SERVER_TARGETS;
     let audio_only = targets == AUDIO_TARGETS;
     if !audio_only {
         remove_retired_vendor_modules(&out.join("target/product").join(product))?;
@@ -1059,7 +1063,11 @@ pub fn build_targets(
         .args(targets.iter().flat_map(|name| {
             if framework_only {
                 let mut outputs = vec![
-                    out.join(framework_output(name, product).expect("known framework target")),
+                    out.join(
+                        framework_output(name, product)
+                            .or_else(|| host_output(name).map(PathBuf::from))
+                            .expect("known framework target"),
+                    ),
                 ];
                 if *name == "services" {
                     outputs.push(out.join(SERVICES_PROFILE));
@@ -1082,6 +1090,10 @@ pub fn build_targets(
     result?;
     if framework_only {
         for name in targets {
+            // A host tool stays in the output tree, where staging runs it.
+            if host_output(name).is_some() {
+                continue;
+            }
             let destination = match *name {
                 name if name.starts_with("libdroidloom_") => {
                     format!("vendor/lib64/{name}.dylib.so")
@@ -1289,6 +1301,18 @@ mod tests {
         }
         assert!(TASK_BACKEND_TARGETS.contains(&"surfaceflinger"));
         assert!(framework_output("surfaceflinger", "unknown").is_none());
+    }
+
+    #[test]
+    fn system_server_targets_have_outputs_for_each_product() {
+        for product in ["droidloom_x86_64", "droidloom_arm64"] {
+            for target in SYSTEM_SERVER_TARGETS {
+                assert!(
+                    framework_output(target, product).is_some() || host_output(target).is_some(),
+                    "{product}: {target}"
+                );
+            }
+        }
     }
 
     #[test]
