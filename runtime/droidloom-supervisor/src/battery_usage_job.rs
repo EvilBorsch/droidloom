@@ -7,12 +7,11 @@
 //! компоненты Android помнит сам, но `shell` их менять не может — только root.
 
 use std::os::fd::OwnedFd;
-use std::process::Stdio;
 
 use async_io::Async;
 
 use super::host_lock::{self, RETRY, Watch};
-use super::{ControlError, android_boot_snapshot, diagnostics};
+use super::{ControlError, android_boot_snapshot, run_in_cell};
 use crate::CellSpec;
 
 const SETTINGS: &str = "com.android.settings";
@@ -87,19 +86,6 @@ fn retire(
         ])?;
     }
     Ok(())
-}
-
-fn run_in_cell(init: u32, args: &[&str]) -> Result<String, ControlError> {
-    let mut command = droidloom_cpu_placement::command("/usr/bin/timeout");
-    command
-        .args(["--kill-after=1s", "10s", "/usr/bin/nsenter", "--target"])
-        .arg(init.to_string())
-        .args([
-            "--mount", "--uts", "--ipc", "--net", "--pid", "--cgroup", "--root", "--wd", "--env",
-            "--",
-        ])
-        .args(args);
-    diagnostics::capture_with_stdin(&mut command, Stdio::null())
 }
 
 #[cfg(test)]
