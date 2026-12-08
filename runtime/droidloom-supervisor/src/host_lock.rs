@@ -267,14 +267,14 @@ fn tell(spec: &CellSpec, framework: &mut Framework, locked: bool) {
 }
 
 /// The control socket's inode, which changes with each `system_server`.
-fn endpoint(init: u32) -> Option<u64> {
+pub(super) fn endpoint(init: u32) -> Option<u64> {
     fs::symlink_metadata(format!("/proc/{init}/root/{FRAMEWORK}/control"))
         .ok()
         .map(|metadata| metadata.ino())
 }
 
 /// Wakes when a `system_server` creates its control socket again.
-fn changes(init: u32) -> Option<Async<OwnedFd>> {
+pub(super) fn changes(init: u32) -> Option<Async<OwnedFd>> {
     // SAFETY: inotify_init1 takes scalar flags and returns a fresh descriptor.
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -297,7 +297,7 @@ fn changes(init: u32) -> Option<Async<OwnedFd>> {
     Async::new(fd).ok()
 }
 
-fn drain(changes: &Async<OwnedFd>) {
+pub(super) fn drain(changes: &Async<OwnedFd>) {
     let mut buffer = [0_u8; 4096];
     // SAFETY: the buffer is valid for its length; the descriptor is nonblocking.
     while unsafe {
@@ -310,7 +310,7 @@ fn drain(changes: &Async<OwnedFd>) {
     {}
 }
 
-async fn wait(stop: &Async<OwnedFd>, timeout: Duration) -> bool {
+pub(super) async fn wait(stop: &Async<OwnedFd>, timeout: Duration) -> bool {
     future::or(
         async {
             let _ = stop.readable().await;

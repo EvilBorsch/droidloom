@@ -62,6 +62,9 @@ mod credential_prompt;
 #[path = "ui_mode.rs"]
 mod ui_mode;
 
+#[path = "android_doze.rs"]
+mod android_doze;
+
 #[path = "cpu_floor.rs"]
 mod cpu_floor;
 
@@ -533,6 +536,8 @@ struct ActiveCell {
     _credential_prompts: Option<host_lock::Watch>,
     /// Answers log requests while the daemon waits for Android.
     _diagnostics: Option<host_lock::Watch>,
+    /// Выключает Doze Android: питанием управляет хост.
+    _android_doze: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -724,6 +729,7 @@ impl Daemon {
             _power_relay: power_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
+            _android_doze: android_doze::start(&spec),
         });
         self.last_exit = None;
         Ok(self.success(format!("started cell {}", spec.id())))
@@ -2164,6 +2170,20 @@ fn android_boot_snapshot(spec: &CellSpec) -> Result<(Option<u32>, Option<String>
             |properties| android_boot_phase(&properties, launcher.exists(), control_ready),
         ),
     ))
+}
+
+/// Команда Android от root в ячейке, с выводом; не дольше 10 с.
+fn run_in_cell(init: u32, args: &[&str]) -> Result<String, ControlError> {
+    let mut command = droidloom_cpu_placement::command("timeout");
+    command
+        .args(["--kill-after=1s", "10s", "nsenter", "--target"])
+        .arg(init.to_string())
+        .args([
+            "--mount", "--uts", "--ipc", "--net", "--pid", "--cgroup", "--root", "--wd", "--env",
+            "--",
+        ])
+        .args(args);
+    diagnostics::capture_with_stdin(&mut command, std::process::Stdio::null())
 }
 
 fn android_properties(init_pid: u32) -> Result<Option<Vec<u8>>, ControlError> {
