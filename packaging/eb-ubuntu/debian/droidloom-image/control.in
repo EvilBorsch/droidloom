@@ -1,0 +1,30 @@
+Package: droidloom-image
+Version: @DEB_VERSION@
+Architecture: arm64
+Maintainer: EvilBorsch <44337169+EvilBorsch@users.noreply.github.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: droidloom-base (>= @BASE_PKGVER@-@BASE_PKGREL@~), droidloom-base (<< @BASE_PKGVER@-@BASE_NEXT_PKGREL@~)
+Section: misc
+Priority: optional
+Homepage: https://github.com/denialwm/droidloom
+Description: Droidloom Android components (vendor image and framework overrides)
+ The Droidloom-built Android vendor partition (Mesa Freedreno/Turnip, Composer,
+ audio, power, Wi-Fi and allocator services) and the files Droidloom puts over
+ the AOSP base partitions: SurfaceFlinger, InputFlinger, services.jar,
+ SystemUI, IME, vold, netd and init compatibility.
+ .
+ It must match droidloom-runtime exactly; it names the droidloom-base release
+@REPACK@ it needs. Repacked unchanged from the upstream Arch Linux ARM package
+@REPACK@ droidloom-image @PKGVER@-@PKGREL@ (commit @COMMIT@).
+@REBUILT@ it needs. services.jar and the system-server oat files are built from commit
+@REBUILT@ @HOST_COMMIT@
+@REBUILT@ of https://github.com/EvilBorsch/droidloom, which is upstream release
+@REBUILT@ @PKGVER@-@PKGREL@ (commit @COMMIT@) with these changes of
+@REBUILT@ behaviour: an Android app whose window covers the whole display, as in
+@REBUILT@ Denial's full-screen layout, runs as a fullscreen task, not in
+@REBUILT@ multi-window mode, so apps such as Telegram show their tablet layout;
+@REBUILT@ a re-shown task below home moves immediately above home so unfocused
+@REBUILT@ Split View partners resume; and Android's BACKGROUND firewall chain is
+@REBUILT@ disabled so background apps keep their network. All other files are
+@REBUILT@ repacked unchanged from the upstream Arch Linux ARM package
+@REBUILT@ droidloom-image @PKGVER@-@PKGREL@.

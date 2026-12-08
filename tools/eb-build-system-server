@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Builds services.jar of droidloom-image from one commit of this fork, with
+# the system-server oat files compiled against the pinned Android base as
+# upstream's package build stages them (droidloom-update system-server-build).
+# For an image whose only changes are Java compiled into services.jar:
+# Droidloom's window policy and patches of frameworks/base's services; every
+# other file of the image stays upstream's.
+# (EvilBorsch fork; see docs/EB-BUILD.md.)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+LOCK="$REPO/packaging/eb-ubuntu/upstream.lock"
+# What may differ from upstream's release: Java compiled into services.jar,
+# that is the window policy and the frameworks/base patches that
+# tools/droidloom-update applies (each checked to change only services/),
+# and the framework's README.
+ALLOWED='^android/framework/(droidloom-window-policy/java/|[0-9]{4}-[^/]+\.patch$|README\.md$)'
+
+usage() {
+    cat >&2 <<USAGE
+Usage: $0 BASE OUT_DIR [REF]
+
+Builds services.jar from commit REF (default HEAD) of this repository and
+compiles the system-server jars against the Android base in BASE, a folder
+with system.img, system_ext.img and product.img (droidloom-base's
+/usr/lib/droidloom/images/images). REF is exported with git archive, so
+uncommitted changes never enter the build. OUT_DIR must not exist or be
+empty; it receives
+
+  root/usr/lib/droidloom/runtime/framework/services.jar
+  root/usr/lib/droidloom/runtime/framework/oat/arm64/*
+                     at their paths in droidloom-image
+  source-commit      the commit they were built from
+  source-date        its committer date (seconds since 1970)
+  source-changes     the commits between upstream's release and it
+  BUILD-INFO.txt     all of that with the files' hashes
+
+EB_WORK (default ~/work-droidloom-system-server) holds the source export,
+the sparse AOSP checkout (fetched once, about 40 GB), the Soong output and
+the Cargo target directory; EB_JOBS (default 12) is the job count.
+USAGE
+    exit 2
+}
+
+[[ $# -ge 2 && $# -le 3 ]] || usage
+BASE="$(realpath -- "$1")"
+OUT="$2"
+REF="${3:-HEAD}"
+WORK="$(realpath -m -- "${EB_WORK:-$HOME/work-droidloom-system-server}")"
+JOBS="${EB_JOBS:-12}"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# shellcheck source=packaging/eb-ubuntu/upstream.lock
+. "$LOCK"
+
+if [[ -f "$HOME/.cargo/env" ]]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.cargo/env"
+fi
+for tool in git cargo python3 fsck.erofs debugfs unzip rsync ninja sha256sum; do
+    command -v "$tool" >/dev/null || die "missing $tool"
+done
+if [[ -e "$OUT" ]]; then
+    [[ -d "$OUT" && -z "$(ls -A -- "$OUT")" ]] || die "$OUT exists and is not empty"
+fi
+
+commit="$(git -C "$REPO" rev-parse --verify "$REF^{commit}")"
+git -C "$REPO" merge-base --is-ancestor "$DROIDLOOM_COMMIT" "$commit" \
+    || die "$commit does not contain upstream release $DROIDLOOM_PKGREL ($DROIDLOOM_COMMIT)"
+# The rest of upstream's image (libinputflinger, SurfaceFlinger, the vendor
+# image) is built from upstream's Android sources and must still match them.
+changed="$(git -C "$REPO" diff --name-only "$DROIDLOOM_COMMIT" "$commit" -- android Android.bp device)"
+outside="$(grep -Ev "$ALLOWED" <<<"$changed" || :)"
+[[ -z "$outside" ]] || die "Android changes outside services.jar need a full image build:
+$outside"
+for patch in $(grep -E '\.patch$' <<<"$changed" || :); do
+    paths="$(git -C "$REPO" show "$commit:$patch" | sed -En 's#^(---|\+\+\+) [ab]/##p' \
+        | grep -v '^services/' || :)"
+    [[ -z "$paths" ]] || die "$patch changes frameworks/base outside services/:
+$paths"
+done
+
+src="$WORK/src"
+rm -rf -- "$src"
+mkdir -p -- "$src"
+git -C "$REPO" archive --format=tar "$commit" | tar -x -C "$src"
+
+# The base must be the pinned one the image's oat files are compiled against.
+python3 -I - "$src/android/manifest/source-lock.json" "$BASE" <<'PY'
+import hashlib, json, pathlib, sys
+partitions = json.load(open(sys.argv[1]))["aosp_ci_base"]["partitions"]
+for name in ("system", "system_ext", "product"):
+    image = pathlib.Path(sys.argv[2]) / f"{name}.img"
+    digest = hashlib.sha256()
+    with open(image, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != partitions[f"{name}_a"]:
+        sys.exit(f"{image} is not the pinned base partition {name}_a")
+PY
+
+export CARGO_TARGET_DIR="$WORK/cargo"
+(cd -- "$src" && cargo build --locked --release -p droidloom-source -p droidloom-update)
+tools="$CARGO_TARGET_DIR/release"
+lock="$src/android/manifest/m2-sparse-source-lock.json"
+if [[ -d "$WORK/aosp-source" ]]; then
+    "$tools/droidloom-source" reconcile --lock "$lock" --output "$WORK/aosp-source"
+    "$tools/droidloom-source" verify-materialized --lock "$lock" --output "$WORK/aosp-source"
+else
+    "$tools/droidloom-source" materialize --lock "$lock" --output "$WORK/aosp-source"
+fi
+
+# droidloom-update takes the base from base/images of the workspace, as an
+# Android build does.
+mkdir -p -- "$WORK/base"
+[[ -L "$WORK/base/images" || ! -e "$WORK/base/images" ]] \
+    || die "$WORK/base/images is not a link to a base; move it away"
+ln -sfn -- "$BASE" "$WORK/base/images"
+
+mkdir -p -- "$OUT"
+OUT="$(realpath -- "$OUT")"
+"$tools/droidloom-update" --source "$src" --jobs "$JOBS" system-server-build \
+    --work "$WORK" --product droidloom_arm64 \
+    --destination "$OUT/root/usr/lib/droidloom/runtime"
+
+printf '%s\n' "$commit" > "$OUT/source-commit"
+git -C "$REPO" log -1 --format=%ct "$commit" > "$OUT/source-date"
+git -C "$REPO" log --no-merges --format='%h %s' "$DROIDLOOM_COMMIT..$commit" -- android/framework \
+    > "$OUT/source-changes"
+{
+    printf 'source: commit %s (%s)\n' "$commit" "$REF"
+    printf 'upstream: Droidloom %s-%s, commit %s\n' "$DROIDLOOM_PKGVER" "$DROIDLOOM_PKGREL" "$DROIDLOOM_COMMIT"
+    printf 'changes since upstream:\n'
+    sed 's/^/  /' "$OUT/source-changes"
+    printf 'base: %s\n\n' "$BASE"
+    (cd "$OUT/root" && find . -type f -printf '%P\n' | sort | xargs sha256sum)
+} > "$OUT/BUILD-INFO.txt"
+cat "$OUT/BUILD-INFO.txt"

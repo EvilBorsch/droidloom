@@ -1,0 +1,65 @@
+Droidloom on the erhai Ubuntu distribution
+==========================================
+
+Three packages make up Droidloom: droidloom-runtime (host programs),
+droidloom-image (Android vendor image and framework overrides) and
+droidloom-base (AOSP system, system_ext and product images). Runtime and
+image always come from the same upstream release; the image names the base
+release it needs.
+
+droidloom-base is the upstream Arch Linux ARM package repacked unchanged.
+droidloom-image ships upstream's files with services.jar and its system-server
+oat files rebuilt from this fork. droidloom-runtime holds upstream's files too,
+except its programs (/usr/bin/droidloom* and
+/usr/lib/droidloom/droidloom-package-helper): they are built for Ubuntu 26.04
+arm64 from
+
+    https://github.com/EvilBorsch/droidloom
+    commit @HOST_COMMIT@
+
+which is upstream's release @PKGVER@-@PKGREL@, commit
+@COMMIT@, with these changes:
+
+@HOST_CHANGES@
+
+On top of upstream release @PKGVER@-@PKGREL@, the erhai fork adds:
+- Android's virtual display turns off after 30 s while no Android window is
+  shown, and turns back on immediately when one becomes visible;
+- Android's Doze is disabled for each system_server (the host owns power);
+- Android Settings' hourly battery-history RTC_WAKEUP alarm is disabled;
+- default task density is 160 dpi per unit of output scale;
+- launcher entries of Android's own applications (com.android.*) carry the
+  "(Android)" suffix;
+- in droidloom-image's services.jar: display-filling windows enter fullscreen
+  mode (so dual-pane tablet apps like Telegram show tablet layouts), re-shown
+  unfocused tasks move immediately above home, and Android's BACKGROUND
+  firewall chain is disabled.
+
+The build recipe is docs/EB-BUILD.md in that repository (branch eb/main).
+
+The kernel needs Binder with binderfs, EROFS with LZ4, policy routing and the
+other options listed in the research report (research/droidloom/README.md in
+the distribution workspace). `droidloom-doctor --format json --pretty` checks
+most of them without changing anything.
+
+First start, as the desktop user inside the Wayland session (not with sudo):
+
+    droidloomctl start
+
+It asks for administrator authentication once (pkexec) to write
+/etc/droidloom/cell.json, /etc/droidloom/runtime.env, the polkit rule
+/etc/polkit-1/rules.d/49-droidloom.rules and Android's data directory
+/var/lib/droidloom/users/UID/data. Then:
+
+    droidloomctl applications
+    droidloomctl launch com.android.settings
+    droidloomctl install /path/to/app.apk
+    droidloomctl stop
+
+A launch starts a stopped Droidloom by itself; that takes as long as
+droidloomctl start. To start Android with every graphical session:
+    systemctl --user enable droidloom.service
+
+Removing the packages keeps /etc/droidloom/cell.json and Android's data;
+purging droidloom-runtime removes /etc/droidloom. Android's data in
+/var/lib/droidloom is only removed by hand.
