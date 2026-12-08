@@ -10,6 +10,7 @@ mod content_threads;
 mod controllers;
 mod cpu_floor;
 mod density;
+mod display_power;
 mod exact_placement;
 mod fence_wakeup;
 mod frame_timeline;
@@ -451,8 +452,7 @@ struct App {
     output_power_manager: Option<ZwlrOutputPowerManagerV1>,
     output_power: Vec<OutputPowerState>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
-    host_display_powered: Option<bool>,
-    published_display_power: Option<bool>,
+    display_power: display_power::DisplayPower,
     presentation_time: PresentationTimeState,
     presentation_clock: Option<u32>,
     seat_state: SeatState,
@@ -575,17 +575,20 @@ impl App {
     fn recompute_display_power(&mut self) -> Result<(), PresenterError> {
         let powered =
             aggregate_display_power(self.output_power.iter().map(|output| output.powered));
-        self.host_display_powered = powered;
+        self.display_power.set_host(powered);
         self.publish_display_power()
     }
 
     fn publish_display_power(&mut self) -> Result<(), PresenterError> {
-        let Some(powered) = self.host_display_powered else {
+        let now = Instant::now();
+        let shown = self
+            .tasks
+            .values()
+            .any(|task| task.accepts_present() && task.visibility() == Visibility::Visible);
+        self.display_power.set_shown(shown, now);
+        let Some(powered) = self.display_power.pending(now) else {
             return Ok(());
         };
-        if self.published_display_power == Some(powered) {
-            return Ok(());
-        }
         let Some(endpoint) = self.endpoint.as_ref().filter(|endpoint| endpoint.ready()) else {
             return Ok(());
         };
@@ -599,7 +602,7 @@ impl App {
         if !powered || (endpoint.direct_input() && self.direct_input.fd().is_none()) {
             self.clear_contacts();
         }
-        self.published_display_power = Some(powered);
+        self.display_power.published(powered);
         Ok(())
     }
 
@@ -2290,6 +2293,7 @@ impl App {
                 task.update_fullscreen();
             }
             EndpointAction::RequestActivation { object } => {
+                self.display_power.android_may_wake(Instant::now());
                 if self.focused != Some(object)
                     && let Some(task) = self
                         .tasks
@@ -2346,7 +2350,10 @@ impl App {
                 object,
                 display: _,
                 package,
-            } => self.create_task(qh, object, &package)?,
+            } => {
+                self.display_power.android_may_wake(Instant::now());
+                self.create_task(qh, object, &package)?;
+            }
             EndpointAction::DestroyTask { object } => self.destroy_task(object)?,
             EndpointAction::RegisterBuffer {
                 object,
@@ -2460,7 +2467,7 @@ impl App {
         self.text_input.disconnect();
         self.endpoint = None;
         self.direct_input.disconnect();
-        self.published_display_power = None;
+        self.display_power.forget_published();
         for object in self.tasks.keys().copied().collect::<Vec<_>>() {
             self.remove_task(object);
         }
@@ -4240,8 +4247,7 @@ fn run() -> Result<(), PresenterError> {
         output_power_manager,
         output_power: Vec::new(),
         idle_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
-        host_display_powered: None,
-        published_display_power: None,
+        display_power: display_power::DisplayPower::default(),
         presentation_time,
         presentation_clock: None,
         seat_state: SeatState::new(&globals, &qh),
@@ -4317,6 +4323,7 @@ fn run_presenter_loop(
         app.apply_pending_resizes(&qh)?;
         app.accept_endpoint()?;
         app.drain_endpoint(&qh)?;
+        app.publish_display_power()?;
         app.refresh_frame_timelines(&qh)?;
         app.flush_timeline_frames(&qh)?;
         app.pump_direct_input()?;
@@ -4391,6 +4398,7 @@ fn poll_sources(
     let stall_deadline = app.stalled_scene_deadline();
     let hide_deadline = app.hide_deadline();
     let idle_targets_deadline = app.idle_targets_deadline();
+    let display_power_deadline = app.display_power.deadline(now);
     // Pending Wayland events must be dispatched before sleeping. The previous
     // fixed timeout masked a missed wakeup here when the socket was drained
     // by another reader but our event queue still contained callbacks.
@@ -4497,6 +4505,7 @@ fn poll_sources(
         .chain(stall_deadline)
         .chain(hide_deadline)
         .chain(idle_targets_deadline)
+        .chain(display_power_deadline)
         .min();
     let timeout = if app.task_work.pending() {
         0 // Flush Wayland first, then service work queued during this turn.
