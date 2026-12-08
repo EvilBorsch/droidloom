@@ -65,6 +65,9 @@ mod ui_mode;
 #[path = "android_doze.rs"]
 mod android_doze;
 
+#[path = "battery_usage_job.rs"]
+mod battery_usage_job;
+
 #[path = "cpu_floor.rs"]
 mod cpu_floor;
 
@@ -538,6 +541,8 @@ struct ActiveCell {
     _diagnostics: Option<host_lock::Watch>,
     /// Выключает Doze Android: питанием управляет хост.
     _android_doze: Option<host_lock::Watch>,
+    /// Выключает ежечасный сбор истории батареи «Настроек» Android.
+    _battery_usage_job: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -730,6 +735,7 @@ impl Daemon {
             _credential_prompts: credential_prompt::start(&spec),
             _diagnostics: diagnostics,
             _android_doze: android_doze::start(&spec),
+            _battery_usage_job: battery_usage_job::start(&spec),
         });
         self.last_exit = None;
         Ok(self.success(format!("started cell {}", spec.id())))
