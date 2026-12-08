@@ -65,8 +65,9 @@ public final class DroidloomFrameworkControl {
         Settings.Global.putInt(context.getContentResolver(), "force_resizable_activities", 1);
         new LockPatternUtils(context).setLockScreenDisabled(true, 0);
         Settings.System.putIntForUser(context.getContentResolver(), "screen_off_timeout", Integer.MAX_VALUE, 0);
-        for (String setting : new String[] {"peak_refresh_rate", "min_refresh_rate"})
-            Settings.System.putFloatForUser(context.getContentResolver(), setting, Float.POSITIVE_INFINITY, 0);
+        // Every rate up to the host's; none forced, so a game's 60 fps vote switches the display.
+        Settings.System.putFloatForUser(context.getContentResolver(), "peak_refresh_rate", Float.POSITIVE_INFINITY, 0);
+        Settings.System.putFloatForUser(context.getContentResolver(), "min_refresh_rate", 0f, 0);
         // The host's name, given by the supervisor at each start (identity.rs).
         String name = SystemProperties.get("ro.droidloom.device_name");
         if (!name.isEmpty()) Settings.Global.putString(context.getContentResolver(), Settings.Global.DEVICE_NAME, name);
@@ -135,6 +136,10 @@ public final class DroidloomFrameworkControl {
                 service.mContext.getSystemService(PowerManager.class).wakeUp(
                         SystemClock.uptimeMillis(), 1, "droidloom:launch");
                 service.mWindowManager.dismissKeyguard(null, null);
+                if (request.has("uri")) {
+                    backend.open(owner, android.net.Uri.parse(request.getString("uri")), 0);
+                    return "opened";
+                }
                 // Explicit resolution launches retain the old launcher's -S behavior.
                 // Ordinary reopens keep Android's task and activity reuse semantics.
                 if (bounds != null) ActivityManager.getService().forceStopPackage(owner, 0);
@@ -144,18 +149,15 @@ public final class DroidloomFrameworkControl {
                 int dpi = request.getInt("dpi");
                 if (dpi < 72) throw new IllegalArgumentException("Invalid display density");
                 // The size is the density alone: a font scale left from Android's settings goes.
-                boolean changed = Settings.System.getFloatForUser(
-                        service.mContext.getContentResolver(), Settings.System.FONT_SCALE, 1f, 0) != 1f;
-                if (changed) {
+                // The density itself is the host's: droidloomctl writes it per unit of output
+                // scale, and the presenter gives the display and each window theirs.
+                if (Settings.System.getFloatForUser(
+                        service.mContext.getContentResolver(), Settings.System.FONT_SCALE, 1f, 0) != 1f) {
                     Settings.System.putFloatForUser(
                             service.mContext.getContentResolver(), Settings.System.FONT_SCALE, 1f, 0);
                     service.updateFontScaleIfNeeded(0);
+                    restartForSize();
                 }
-                if (service.mWindowManager.getBaseDisplayDensity(0) != dpi) {
-                    service.mWindowManager.setForcedDisplayDensityForUser(0, dpi, 0);
-                    changed = true;
-                }
-                if (changed) restartForSize();
                 return "dpi=" + dpi;
             }
             case 3: return DroidloomApplicationCatalog.listApplications(service.mContext, 0).toString();

@@ -84,11 +84,8 @@ enum Action {
         #[arg(long)]
         surfaceflinger_only: bool,
     },
-    /// Compile services.jar and the host dex2oat in a workspace holding a
-    /// materialized aosp-source and the pinned base in base/images, then
-    /// precompile the system-server jars against that base as a package build
-    /// stages them. Stages `framework/services.jar` and `framework/oat` under
-    /// the destination, for an image whose only change is the framework's Java.
+    /// Собрать services.jar и хостовый dex2oat и скомпилировать oat-файлы
+    /// system_server против зафиксированной базы (для изменений только в Java).
     SystemServerBuild {
         #[arg(long)]
         work: PathBuf,
@@ -396,7 +393,7 @@ fn execute(args: Args) -> Result<()> {
                 ..
             })
         ) {
-            &["surfaceflinger"]
+            &["surfaceflinger", "libgui"]
         } else if matches!(
             args.command,
             Some(Action::FrameworkBuild { tasks: true, .. })
@@ -413,11 +410,9 @@ fn execute(args: Args) -> Result<()> {
         } else {
             "x86_64"
         };
-        // The inputs of an Android build: the pinned base, its system extracted.
         let base = assemble::prepare_inputs(&repo, &work, arch)?;
         assemble::prepare_mesa(&repo, &work, &work, &assemble::source_lock(&repo, arch))?;
-        // Soong reads the native bridge's blueprints even for a product that does
-        // not build it; other workspaces have its checkout from an x86_64 build.
+        // Soong читает blueprint-файлы native bridge даже при сборке arm64.
         native_bridge::prepare_source(&repo, &source)?;
         android::build_targets(
             &repo,

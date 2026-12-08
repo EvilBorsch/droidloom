@@ -11,7 +11,6 @@ mod authentication;
 pub mod cgroup_delegation;
 mod app_properties;
 pub mod boot_notice;
-pub mod desktop_notice;
 pub mod control;
 mod cpu_placement;
 pub mod development;
@@ -23,7 +22,6 @@ pub mod host_gpu;
 pub mod host_storage;
 mod identity;
 pub mod linux_plan;
-pub mod on_demand;
 mod package_cache;
 pub mod storage_backup;
 pub mod storage_migration;
@@ -133,7 +131,8 @@ pub enum GraphicsBackend {
     /// Native DRM rendering and allocation; retains existing cell behavior.
     #[default]
     Drm,
-    /// Native DRM rendering with portable linear system DMA-heap images.
+    /// Native DRM rendering with portable linear system DMA-heap images: an
+    /// Arm Mali, whose kernel drivers minigbm has no backend for.
     DrmDmaHeap,
     /// Turnip KGSL rendering, Zink GLES and linear system DMA-heap images.
     KgslDmaHeap,
@@ -161,7 +160,9 @@ impl GraphicsBackend {
     /// Android's driver choices for this pairing, over the image's own.
     pub fn properties(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Drm | Self::DrmDmaHeap | Self::KgslDmaHeap => &[],
+            Self::Drm | Self::KgslDmaHeap => &[],
+            // The image has no Mali Vulkan driver for games' ANGLE to run on.
+            Self::DrmDmaHeap => &[("debug.graphics.angle.force_enable_angle_for_games", "0")],
             Self::Forwarding => &[("ro.hardware.vulkan", "droidloom"), ("ro.hardware.egl", "angle")],
         }
     }
@@ -807,6 +808,12 @@ mod tests {
         let result = GraphicsBackend::Forwarding.product_properties(input);
         assert_eq!(result, "ro.product.name=droidloom\nro.hardware.vulkan=droidloom\nro.hardware.egl=angle\n");
         assert_eq!(GraphicsBackend::Forwarding.product_properties(&result), result);
+    }
+
+    #[test]
+    fn mali_games_start_on_mesa() {
+        let result = GraphicsBackend::DrmDmaHeap.product_properties("ro.product.name=droidloom\n");
+        assert_eq!(result, "ro.product.name=droidloom\ndebug.graphics.angle.force_enable_angle_for_games=0\n");
     }
 
     #[test]

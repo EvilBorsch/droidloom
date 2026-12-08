@@ -93,13 +93,16 @@ root instead of the dark backing, so a host that draws the parent beneath it
 shows the app through the dialog's dim.
 
 An app that hides the status bar, as an immersive game does with
-`WindowInsetsController.hide(statusBars())` or `FLAG_FULLSCREEN`, asks for the
-whole screen. The task's main window carries that request to system_server,
-which republishes the task when it changes (task-control 3.6). Composer sends
-`SetFullscreen` (protocol 1.13, capability `TASK_FULLSCREEN`), and the
-presenter calls `xdg_toplevel.set_fullscreen`, or `unset_fullscreen` once the
-app shows the bar again. The compositor decides what fullscreen means there,
-such as hiding its own status bar over the window.
+`WindowInsetsController.hide(statusBars())` or `FLAG_FULLSCREEN`, takes a
+phone's whole screen. The task's main window carries that request to
+system_server, which republishes the task when it changes (task-control 3.6).
+Composer sends `SetFullscreen` (protocol 1.13, capability `TASK_FULLSCREEN`),
+and on a phone the presenter calls `xdg_toplevel.set_fullscreen`, or
+`unset_fullscreen` once the app shows the bar again. A window counts as on a
+phone where Denial runs its phone layout, or anywhere in the `mobile` session
+mode. On a desktop the app stays in its window, floating or maximized, as in
+Android's own desktop mode: the user makes the window fullscreen with the
+compositor.
 
 Task destruction has two phases: request host window destruction once, retaining
 the binding to route the displayed frame's final buffer release; then remove the
@@ -115,7 +118,7 @@ existing targeted InputDispatcher path. WMS publishes bounds and application
 tokens on changes, outside its global lock. This removes per-event task-bounds
 Binder queries, Java event conversion and the bridge-to-InputFlinger event-parcel
 transaction. Task/token replacement and disconnects cancel active input before
-releasing the old Binder token. Input ABI 7 and native input ABI 2 are checked
+releasing the old Binder token. Input ABI 9 and native input ABI 2 are checked
 across the compiled peers. The framework policy starts the listener and handles
 infrequent power effects on its existing handler.
 
@@ -269,9 +272,10 @@ Direct-layer presentation also skips attachment, damage and commit requests for
 children whose effective geometry and buffer/read-ticket or solid color are
 unchanged. Parent commits still apply the scene atomically. New read tickets,
 geometry/color changes and returning from composed fallback remain observable.
-Partial-damage transport is deferred for the current Denial target; changed
-layers still receive full damage. The demonstrated saving is protocol work,
-with frame-time gains unmeasured. Clipboard changes below remain a lower priority.
+Changed layers carry their producer's damage when the host offers
+`LAYER_DAMAGE` (see [architecture](architecture.md#renderinput-fast-path-work));
+anything else still receives full damage. Clipboard changes below remain a
+lower priority.
 
 Composition targets are now allocated on demand with negotiated protocol 1.7.
 SurfaceFlinger tries direct layers from geometry-only output state before
@@ -286,8 +290,7 @@ See [render/input fast-path work](architecture.md#renderinput-fast-path-work).
 The target for further runtime work is ordinary ARM64 Android phones running
 Linux, preserving Android multitasking and background services. Memory-pressure
 policy is deferred; reducing cached-app retention is not a performance target.
-Partial-damage work remains deferred for Denial. The following runtime targets
-preserve that policy; items 1, 2 and 4 are implemented:
+The following runtime targets; items 1, 2 and 4 are implemented:
 
 1. **Skip unchanged tasks before SurfaceFlinger prepares them — implemented.**
    The [task work gate](../android/surfaceflinger/0014-droidloom-task-work-gate.patch)
@@ -596,13 +599,11 @@ provide the host drag-and-drop contract.
 
 ## Media, devices and permission presentation
 
-Connect Android MediaSession state to per-app MPRIS players, including supported
-transport actions and seeking. Host media keys then reach the active Android
-player, and Android lock-screen media UI becomes unnecessary for desktop use.
-Use notifications for notifications and media sessions for player state. The
-[MPRIS specification](https://specifications.freedesktop.org/mpris/latest/)
-defines the host-facing contract; apps exposing no useful session need a
-documented fallback.
+Android MediaSession state reaches per-app MPRIS players with transport
+actions and seeking ([desktop integration](desktop-integration.md#media-players)),
+so host media keys and panels reach Android players. Still open: apps exposing
+no useful session need a documented fallback, and the media notification is
+forwarded beside the player.
 
 Camera, location and screen capture should use backends in their owning Android
 services with narrowly granted host resources. Use portal/device capability

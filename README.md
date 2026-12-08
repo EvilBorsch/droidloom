@@ -19,8 +19,8 @@ seconds on mobile**.
   All three are ARM64 builds, translated by Teto.</em>
 </p>
 
-Available as an **early preview** for x86_64 Arch Linux and aarch64 Arch Linux
-ARM. **[Install it](#install-the-preview)** ·
+Available as an **early preview** for Arch Linux, Ubuntu, Debian, Fedora and NixOS
+on x86_64, and Arch Linux ARM on aarch64. **[Install it](#install-the-preview)** ·
 **[Latest release](https://github.com/denialwm/droidloom/releases/latest)**
 
 ## Yes, NVIDIA too.
@@ -73,7 +73,9 @@ is on.
   are your Linux folders, shared automatically. Files saved on Linux appear
   in Android's gallery and file pickers.
 - **Your keyboard.** Text fields use the compositor's input method through
-  `zwp_text_input_v3`. Android never draws a keyboard of its own.
+  `zwp_text_input_v3`. Android never draws a keyboard of its own, and Android
+  keyboard apps are not supported: one you select in Android stays invisible.
+  Restarting Droidloom selects the host's keyboard again.
 - **Your audio.** Sound goes through PipeWire, with loudness controlled by the
   host mixer. The microphone stays off until you allow it.
 - **Your fingerprints.** Android biometric requests use fingers already
@@ -98,7 +100,8 @@ apps run natively.
 
 Apps run during development include WhatsApp, Telegram, Discord, Firefox,
 TikTok, Google Play, Arknights, Arknights: Endfield, Brawl Stars, Clash of Clans
-and Neverness to Everness. Google apps are an optional add-on.
+and Neverness to Everness. Google Play comes with one flag at install:
+`sh install.sh --gapps`.
 
 ## Fast frames. Less wasted work.
 
@@ -157,19 +160,28 @@ Their contracts are in [docs/contracts](docs/contracts).
 Follow the **[step-by-step installation guide](docs/INSTALL.md)**, including
 first-time setup and **[installing APKs](docs/INSTALL.md#5-install-an-apk)**.
 
-1. Download and review the installer:
+On Arch Linux, Ubuntu, Debian, Fedora or Arch Linux ARM ([NixOS has a
+flake](docs/INSTALL.md#nixos)):
 
-   ```console
-   curl -fLO https://denialwm.github.io/droidloom/install.sh
-   less install.sh
-   ```
+```console
+curl -fLO https://denialwm.github.io/droidloom/install.sh
+less install.sh
+sh install.sh --gapps
+droidloomctl start
+```
 
-2. Run `sh install.sh` to add the pacman repository and install or update
-   Droidloom's packages. It picks the x86_64 or aarch64 repository for your machine, asks
-   for administrator access and keeps pacman's confirmation before a full
-   system upgrade. Droidloom packages are currently unsigned over HTTPS; this
-   policy is scoped to the Droidloom repository. Later updates arrive through
-   normal `sudo pacman -Syu`.
+1. `sh install.sh --gapps` adds Droidloom's repository to your package manager
+   and installs Droidloom with Google apps: Play Store, Play services and Google
+   Services Framework. Leave out `--gapps` for Droidloom alone. It asks for
+   administrator access and keeps your package manager's confirmation; on Arch
+   that is a full system upgrade. The repositories for Ubuntu, Debian and Fedora
+   are signed; Arch's packages are currently unsigned over HTTPS, a policy scoped
+   to the Droidloom repository. Updates, Google apps included, arrive with your
+   normal system updates.
+2. Already installed without Google apps? Install the `droidloom-gapps` package.
+   They turn on by themselves if Android has never started yet; otherwise
+   they need fresh Android storage
+   ([how](docs/INSTALL.md#google-apps)).
 3. From your normal Wayland desktop terminal, run `droidloomctl start`. First start
    requests administrator authentication to create Android data, runtime
    configuration and the system-service permission. The guide includes an explicit
@@ -177,10 +189,8 @@ first-time setup and **[installing APKs](docs/INSTALL.md#5-install-an-apk)**.
 4. Try `droidloomctl launch com.android.settings`, then install your APKs with
    `droidloomctl install /path/to/application.apk`.
 
-Startup is manual, or on demand: launching an app starts a stopped runtime
-first, without enabling it for later sessions. Google apps are not included;
-an experimental [builder](docs/BUILDING.md#optional-google-apps) can add them
-from archives you supply.
+After that first start, Droidloom starts with your session. Launching an app does
+not start a stopped runtime.
 
 ## Use Droidloom
 

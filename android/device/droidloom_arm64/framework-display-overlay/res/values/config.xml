@@ -10,8 +10,24 @@
     <!-- The host draws the wallpaper; Android's never reaches a display.
          Waiting for it at boot only ends in WindowManager's 30 s timeout. -->
     <bool name="config_checkWallpaperAtBoot">false</bool>
+    <!-- A display offers the rates its host output switches between, up to
+         the user's. Android's default caps it at 60 Hz without a vote, and
+         frames that bypass SurfaceFlinger never vote by their content, so a
+         fullscreen app would drop the output to 60. No default, and no peak
+         below the user's rate: apps' votes alone pick a lower mode. -->
+    <integer name="config_defaultRefreshRate">0</integer>
+    <integer name="config_defaultPeakRefreshRate">1000</integer>
     <!-- Linux owns whole-host suspend. Android still defers its own background
          work when the host display is off; the cell has no motion sensor. -->
     <bool name="config_enableAutoPowerModes">true</bool>
     <bool name="config_autoPowerModeUseMotionSensor">false</bool>
+    <!-- With the Google apps add-on, Play services is Android's fused and
+         network location provider, as on Pixels. Android gives location to
+         these packages for good at the first start of new storage; without
+         it, every app asking Play services for its position gets none. A
+         package that is not installed is skipped. -->
+    <string-array name="config_locationProviderPackageNames" translatable="false">
+        <item>com.android.location.fused</item>
+        <item>com.google.android.gms</item>
+    </string-array>
 </resources>

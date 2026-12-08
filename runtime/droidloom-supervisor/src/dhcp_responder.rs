@@ -43,44 +43,50 @@ const OPTION_RENEWAL_TIME: u8 = 58;
 const OPTION_REBINDING_TIME: u8 = 59;
 const OPTION_END: u8 = 255;
 
-/// The one address the cell gets, and how it reaches the host and resolvers.
+/// The one address the cell gets, and how it reaches the host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Lease {
     pub(crate) server: Ipv4Addr,
     pub(crate) client: Ipv4Addr,
     pub(crate) prefix_len: u8,
-    pub(crate) dns: Resolvers,
 }
 
-/// The resolvers of a lease, in the order the cell tries them: at least one,
-/// at most [`Resolvers::MAX`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Resolvers {
-    servers: [Ipv4Addr; Resolvers::MAX],
-    len: usize,
-}
+/// systemd-resolved's list of the servers it asks, then the classic file.
+const RESOLV_CONF: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"];
+const PUBLIC_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
-impl Resolvers {
-    pub(crate) const MAX: usize = 4;
-
-    /// `first`, then those of `rest` not listed yet, up to [`Self::MAX`].
-    pub(crate) fn new(first: Ipv4Addr, rest: impl IntoIterator<Item = Ipv4Addr>) -> Self {
-        let mut resolvers = Self {
-            servers: [first; Self::MAX],
-            len: 1,
-        };
-        for server in rest {
-            if resolvers.len < Self::MAX && !resolvers.as_slice().contains(&server) {
-                resolvers.servers[resolvers.len] = server;
-                resolvers.len += 1;
-            }
+/// The host network's own resolvers, which some networks alone answer DNS,
+/// then public ones for when those are gone. Read for each lease.
+fn dns() -> Vec<Ipv4Addr> {
+    let host = RESOLV_CONF
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|text| nameservers(&text))
+        .find(|servers| !servers.is_empty())
+        .unwrap_or_default();
+    let mut servers: Vec<_> = host.into_iter().take(2).collect();
+    for public in PUBLIC_DNS {
+        if !servers.contains(&public) {
+            servers.push(public);
         }
-        resolvers
     }
+    servers
+}
 
-    pub(crate) fn as_slice(&self) -> &[Ipv4Addr] {
-        &self.servers[..self.len]
+/// A resolv.conf's IPv4 servers, without the host's own on its loopback.
+fn nameservers(resolv_conf: &str) -> Vec<Ipv4Addr> {
+    let mut servers = Vec::new();
+    for line in resolv_conf.lines() {
+        if let Some(server) = line.strip_prefix("nameserver")
+            && let Some(Ok(server)) = server.split_whitespace().next().map(str::parse::<Ipv4Addr>)
+            && !server.is_loopback()
+            && !server.is_unspecified()
+            && !servers.contains(&server)
+        {
+            servers.push(server);
+        }
     }
+    servers
 }
 
 /// Answers DHCP on one host interface until dropped.
@@ -157,7 +163,42 @@ fn packet_socket(index: i32) -> io::Result<OwnedFd> {
     if bound < 0 {
         return Err(io::Error::last_os_error());
     }
+    attach_dhcp_filter(&socket)?;
     Ok(socket)
+}
+
+/// Filter the IPv4 packet socket in the kernel to UDP port 67 (DHCP server)
+/// so unrelated container traffic does not wake the responder thread.
+fn attach_dhcp_filter(socket: &OwnedFd) -> io::Result<()> {
+    let mut filter = [
+        libc::sock_filter { code: 0x30, jt: 0, jf: 0, k: 9 },
+        libc::sock_filter { code: 0x15, jt: 0, jf: 6, k: u32::from(PROTOCOL_UDP) },
+        libc::sock_filter { code: 0x28, jt: 0, jf: 0, k: 6 },
+        libc::sock_filter { code: 0x45, jt: 4, jf: 0, k: 0x1fff },
+        libc::sock_filter { code: 0xb1, jt: 0, jf: 0, k: 0 },
+        libc::sock_filter { code: 0x48, jt: 0, jf: 0, k: 2 },
+        libc::sock_filter { code: 0x15, jt: 0, jf: 1, k: u32::from(SERVER_PORT) },
+        libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0xffff },
+        libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: 0 },
+    ];
+    let prog = libc::sock_fprog {
+        len: u16::try_from(filter.len()).expect("BPF filter length fits u16"),
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: prog points to the valid filter array for the duration of setsockopt.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_FILTER,
+            (&raw const prog).cast(),
+            socklen::<libc::sock_fprog>(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn link_address(index: i32, mac: [u8; 6]) -> libc::sockaddr_ll {
@@ -233,7 +274,7 @@ fn serve(socket: &OwnedFd, stop: &OwnedFd, index: i32, lease: Lease) {
         let Some(request) = dhcp_payload(&buffer[..received]) else {
             continue;
         };
-        let Some(reply) = reply(request, lease) else {
+        let Some(reply) = reply(request, lease, &dns()) else {
             continue;
         };
         let packet = udp_packet(lease.server, reply.destination, &reply.payload);
@@ -282,7 +323,7 @@ struct Reply {
 
 /// The server's answer to one client message, as RFC 2131 describes it for a
 /// server with a single address to give.
-fn reply(request: &[u8], lease: Lease) -> Option<Reply> {
+fn reply(request: &[u8], lease: Lease, dns: &[Ipv4Addr]) -> Option<Reply> {
     if request.len() < BOOTP_FIXED_LEN + 4
         || request[0] != 1
         || request[1] != 1
@@ -342,10 +383,8 @@ fn reply(request: &[u8], lease: Lease) -> Option<Reply> {
         payload.extend_from_slice(&mask.to_be_bytes());
         payload.extend_from_slice(&[OPTION_ROUTER, 4]);
         payload.extend_from_slice(&lease.server.octets());
-        let resolvers = lease.dns.as_slice();
-        // At most Resolvers::MAX addresses of four bytes: fits the length byte.
-        payload.extend_from_slice(&[OPTION_DNS, (resolvers.len() * 4) as u8]);
-        for server in resolvers {
+        payload.extend_from_slice(&[OPTION_DNS, u8::try_from(dns.len() * 4).ok()?]);
+        for server in dns {
             payload.extend_from_slice(&server.octets());
         }
     }
@@ -460,14 +499,11 @@ fn checksum(parts: &[&[u8]]) -> u16 {
 mod tests {
     use super::*;
 
-    fn lease() -> Lease {
-        Lease {
-            server: Ipv4Addr::new(10, 177, 0, 1),
-            client: Ipv4Addr::new(10, 177, 0, 2),
-            prefix_len: 30,
-            dns: Resolvers::new(Ipv4Addr::new(1, 1, 1, 1), [Ipv4Addr::new(8, 8, 8, 8)]),
-        }
-    }
+    const LEASE: Lease = Lease {
+        server: Ipv4Addr::new(10, 177, 0, 1),
+        client: Ipv4Addr::new(10, 177, 0, 2),
+        prefix_len: 30,
+    };
     const MAC: [u8; 6] = [0x02, 0x64, 0x6c, 0, 0, 2];
 
     fn request(message_type: u8, extra: &[u8]) -> Vec<u8> {
@@ -507,7 +543,7 @@ mod tests {
 
     #[test]
     fn discover_gets_the_cell_lease() {
-        let offer = reply(&request(DISCOVER, &[]), lease()).expect("offer");
+        let offer = reply(&request(DISCOVER, &[]), LEASE, &PUBLIC_DNS).expect("offer");
         assert_eq!(option(&offer, OPTION_MESSAGE_TYPE), Some(vec![OFFER]));
         assert_eq!(offer.payload[4..8], [1, 2, 3, 4]);
         assert_eq!(offer.payload[16..20], [10, 177, 0, 2]);
@@ -523,7 +559,7 @@ mod tests {
         );
         assert_eq!(option(&offer, OPTION_SERVER_ID), Some(vec![10, 177, 0, 1]));
         assert!(offer.payload.len() >= BOOTP_MIN_LEN);
-        assert_eq!((offer.destination, offer.mac), (lease().client, MAC));
+        assert_eq!((offer.destination, offer.mac), (LEASE.client, MAC));
     }
 
     #[test]
@@ -542,7 +578,7 @@ mod tests {
             0,
             1,
         ];
-        let ack = reply(&request(REQUEST, &wanted), lease()).expect("ack");
+        let ack = reply(&request(REQUEST, &wanted), LEASE, &PUBLIC_DNS).expect("ack");
         assert_eq!(option(&ack, OPTION_MESSAGE_TYPE), Some(vec![ACK]));
         assert_eq!(
             option(&ack, OPTION_LEASE_TIME),
@@ -550,29 +586,32 @@ mod tests {
         );
 
         let other = [OPTION_REQUESTED_ADDRESS, 4, 192, 168, 1, 50];
-        let nak = reply(&request(REQUEST, &other), lease()).expect("nak");
+        let nak = reply(&request(REQUEST, &other), LEASE, &PUBLIC_DNS).expect("nak");
         assert_eq!(option(&nak, OPTION_MESSAGE_TYPE), Some(vec![NAK]));
         assert_eq!(nak.payload[16..20], [0, 0, 0, 0]);
         assert_eq!((nak.destination, nak.mac), (Ipv4Addr::BROADCAST, [0xff; 6]));
 
         let elsewhere = [OPTION_SERVER_ID, 4, 192, 168, 1, 1];
-        assert_eq!(reply(&request(REQUEST, &elsewhere), lease()), None);
+        assert_eq!(
+            reply(&request(REQUEST, &elsewhere), LEASE, &PUBLIC_DNS),
+            None
+        );
     }
 
     #[test]
     fn renewal_from_a_bound_client_is_unicast() {
         let mut renew = request(REQUEST, &[]);
         renew[12..16].copy_from_slice(&[10, 177, 0, 2]);
-        let ack = reply(&renew, lease()).expect("ack");
+        let ack = reply(&renew, LEASE, &PUBLIC_DNS).expect("ack");
         assert_eq!(option(&ack, OPTION_MESSAGE_TYPE), Some(vec![ACK]));
-        assert_eq!((ack.destination, ack.mac), (lease().client, MAC));
+        assert_eq!((ack.destination, ack.mac), (LEASE.client, MAC));
     }
 
     #[test]
     fn broadcast_flag_is_honoured() {
         let mut discover = request(DISCOVER, &[]);
         discover[10] = 0x80;
-        let offer = reply(&discover, lease()).expect("offer");
+        let offer = reply(&discover, LEASE, &PUBLIC_DNS).expect("offer");
         assert_eq!(
             (offer.destination, offer.mac),
             (Ipv4Addr::BROADCAST, [0xff; 6])
@@ -583,7 +622,7 @@ mod tests {
     #[test]
     fn replies_round_trip_through_the_ip_and_udp_headers() {
         let payload = request(DISCOVER, &[]);
-        let packet = udp_packet(lease().client, lease().server, &payload);
+        let packet = udp_packet(LEASE.client, LEASE.server, &payload);
         assert_eq!(checksum(&[&packet[..20]]), 0);
         // A reply addressed back to the server port parses as a request again.
         let mut to_server = packet.clone();
@@ -594,13 +633,23 @@ mod tests {
 
     #[test]
     fn malformed_messages_are_ignored() {
-        assert_eq!(reply(&[], lease()), None);
+        assert_eq!(reply(&[], LEASE, &PUBLIC_DNS), None);
         let mut wrong_cookie = request(DISCOVER, &[]);
         wrong_cookie[BOOTP_FIXED_LEN] = 0;
-        assert_eq!(reply(&wrong_cookie, lease()), None);
+        assert_eq!(reply(&wrong_cookie, LEASE, &PUBLIC_DNS), None);
         let mut truncated = request(DISCOVER, &[]);
         truncated.truncate(BOOTP_FIXED_LEN + 6);
-        assert_eq!(reply(&truncated, lease()), None);
-        assert_eq!(reply(&request(7, &[]), lease()), None);
+        assert_eq!(reply(&truncated, LEASE, &PUBLIC_DNS), None);
+        assert_eq!(reply(&request(7, &[]), LEASE, &PUBLIC_DNS), None);
+    }
+
+    #[test]
+    fn nameservers_are_the_ones_the_cell_can_reach() {
+        let text = "# comment\nnameserver 127.0.0.53\noptions edns0\nnameserver 192.168.0.1\n\
+                    nameserver fe80::1%wlan0\nnameserver 192.168.0.1\nnameserver\nnameserver 10.0.0.2 # x\n";
+        assert_eq!(
+            nameservers(text),
+            [Ipv4Addr::new(192, 168, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
+        );
     }
 }

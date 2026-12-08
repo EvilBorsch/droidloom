@@ -317,6 +317,10 @@ fn package_layout(
             "usr/share/polkit-1/actions/org.droidloom.setup.policy",
         ),
         (
+            "70-droidloom.rules",
+            "usr/lib/udev/rules.d/70-droidloom.rules",
+        ),
+        (
             "60-droidloom-upgrade.hook",
             "usr/share/libalpm/hooks/60-droidloom-upgrade.hook",
         ),
@@ -327,6 +331,18 @@ fn package_layout(
         (
             "90-droidloom-installed.hook",
             "usr/share/libalpm/hooks/90-droidloom-installed.hook",
+        ),
+        (
+            "droidloom.menu",
+            "etc/xdg/menus/applications-merged/droidloom.menu",
+        ),
+        (
+            "droidloom.directory",
+            "usr/share/desktop-directories/droidloom.directory",
+        ),
+        (
+            "droidloom-install-apk.desktop",
+            "usr/share/applications/droidloom-install-apk.desktop",
         ),
         ("README.md", "usr/share/doc/droidloom/README.md"),
     ] {

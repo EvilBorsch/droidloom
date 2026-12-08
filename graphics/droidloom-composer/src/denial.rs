@@ -41,6 +41,14 @@ impl RenderTargetDemand {
             .filter(|serial| enabled && !has_pool && self.requested != Some(*serial))
     }
 
+    /// The host released the current generation's pool: the next composition
+    /// asks for a new one.
+    pub fn pool_released(&mut self, serial: u32) {
+        if self.requested == Some(serial) {
+            self.requested = None;
+        }
+    }
+
     /// Record only a successfully sent request; transport failure is retryable.
     pub fn sent(&mut self, serial: u32) {
         if self.serial == Some(serial) {
@@ -98,6 +106,13 @@ pub enum AppliedDenialEvent {
         transform: Transform,
         /// Host refresh policy in millihertz.
         refresh_millihz: u32,
+        /// Whether the display modes Android sees changed.
+        modes_changed: bool,
+    },
+    /// The host output's switchable refresh rates changed.
+    RefreshRates {
+        /// Whether the display modes Android sees changed.
+        modes_changed: bool,
     },
     /// The task's density changed with the output it is on.
     Density {
@@ -420,7 +435,7 @@ impl DenialTaskBinding {
                 refresh_millihz,
                 ..
             } => {
-                session
+                let modes_changed = session
                     .windows_mut()
                     .composer_for_display_mut(self.display)?
                     .configure(Configure {
@@ -438,7 +453,15 @@ impl DenialTaskBinding {
                     scale_denominator: *scale_denominator,
                     transform: *transform,
                     refresh_millihz: *refresh_millihz,
+                    modes_changed,
                 })
+            }
+            DenialMessage::RefreshRates { rates, .. } => {
+                let modes_changed = session
+                    .windows_mut()
+                    .composer_for_display_mut(self.display)?
+                    .set_refresh_rates(rates.clone());
+                Ok(AppliedDenialEvent::RefreshRates { modes_changed })
             }
             DenialMessage::Insets {
                 left,
@@ -529,6 +552,7 @@ fn message_object(message: &DenialMessage) -> Option<TaskObjectId> {
         | DenialMessage::Insets { object, .. }
         | DenialMessage::Density { object, .. }
         | DenialMessage::KeyboardInset { object, .. }
+        | DenialMessage::RefreshRates { object, .. }
         | DenialMessage::Visibility { object, .. }
         | DenialMessage::Close { object }
         | DenialMessage::BufferReleased { object, .. }
@@ -617,6 +641,10 @@ mod tests {
         assert_eq!(demand.request(true, true), None); // Even if every target is busy.
         demand.sent(4);
         assert_eq!(demand.request(true, false), None);
+        demand.pool_released(3); // An older generation's pool changes nothing.
+        assert_eq!(demand.request(true, false), None);
+        demand.pool_released(4); // The host released the idle pool.
+        assert_eq!(demand.request(true, false), Some(4));
     }
     use crate::{
         ClientTarget, Composition, LayerId, LayerState, PowerMode, ReservedTaskWindowSpec,

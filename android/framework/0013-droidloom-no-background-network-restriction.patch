@@ -21,21 +21,20 @@ confines this to Droidloom cells.
 diff --git a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
 --- a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
 +++ b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
-@@ -539,6 +539,13 @@
+@@ -539,6 +539,12 @@
       */
      private boolean mUseDifferentDelaysForBackgroundChain;
  
-+    // The read-only product marker of Droidloom cells. The host owns power in
-+    // a cell: a sleeping host freezes Android whole, and a running host keeps
-+    // its apps' network, so Android takes no network from an app for being in
-+    // the background (FIREWALL_CHAIN_BACKGROUND, BLOCKED_REASON_APP_BACKGROUND).
++    // Признак ячейки Droidloom: питанием управляет хост (во сне хост замораживает
++    // Android целиком), поэтому фоновая цепочка файрвола и блокировка сети за фон
++    // не должны отбирать сеть у приложений (FIREWALL_CHAIN_BACKGROUND).
 +    private static final boolean DROIDLOOM = SystemProperties.getBoolean(
 +            "ro.vendor.droidloom.surfaceflinger_tasks", false);
 +
      /**
       * Core uids and apps without the internet permission will not have any firewall rules applied
       * to them.
-@@ -1151,7 +1158,7 @@
+@@ -1151,7 +1157,7 @@
                          writePolicyAL();
                      }
  
@@ -44,7 +43,7 @@ diff --git a/services/core/java/com/android/server/net/NetworkPolicyManagerServi
                      setRestrictBackgroundUL(mLoadedRestrictBackground, "init_service");
                      updateRulesForGlobalChangeAL(false);
                      updateNotificationsNL();
-@@ -5838,7 +5845,7 @@
+@@ -5838,7 +5844,7 @@
              newBlockedReasons |= (mLowPowerStandbyActive ? BLOCKED_REASON_LOW_POWER_STANDBY : 0);
              newBlockedReasons |= (isUidIdle ? BLOCKED_REASON_APP_STANDBY : 0);
              newBlockedReasons |= (uidBlockedState.blockedReasons & BLOCKED_REASON_RESTRICTED_MODE);

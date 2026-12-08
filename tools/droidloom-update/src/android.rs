@@ -20,6 +20,7 @@ pub const TARGETS: &[&str] = &[
     "init_second_stage",
     "netd",
     "vold",
+    "installd",
     "libbinder",
     "servicemanager",
     "libmeminfo",
@@ -30,6 +31,8 @@ pub const TARGETS: &[&str] = &[
     "libGLESv1_CM_angle",
     "libGLESv2_angle",
     "surfaceflinger",
+    // SurfaceFlinger's frame lanes and the queues that use them are one ABI.
+    "libgui",
     "libdroidloom_surface_bridge",
     "libdroidloom_task_control",
     "libdroidloom_selinux_compat",
@@ -55,6 +58,7 @@ pub const TASK_BACKEND_TARGETS: &[&str] = &[
     "services",
     "libinputflinger",
     "surfaceflinger",
+    "libgui",
     "DroidloomIME",
     "DroidloomSystemUI",
     "android.hardware.graphics.composer3-service.droidloom",
@@ -71,8 +75,7 @@ pub const TASK_BACKEND_TARGETS: &[&str] = &[
     "libdroidloom_denial_protocol",
     "libdroidloom_transport",
 ];
-// services.jar and the host compiler of the system-server oat files, for an
-// image whose only change is the framework's Java (system-server-build).
+// services.jar и хостовый dex2oat для сборки только Java-изменений фреймворка.
 pub const SYSTEM_SERVER_TARGETS: &[&str] = &["services", "dex2oat"];
 // These APEX components are installed by Droidloom's compatibility projection.
 // Request their compiled outputs, without asking AOSP to install them into system.
@@ -111,6 +114,10 @@ pub fn apex_output_for_product(name: &str, product: &str) -> Option<PathBuf> {
     }
 }
 const PATCHES: &[(&str, &str)] = &[
+    (
+        "build/soong",
+        "android/aosp-patches/0041-soong-analysis-memory-limit.patch",
+    ),
     (
         "build/make",
         "android/aosp-patches/0017-build-hwui-vulkan-unset.patch",
@@ -337,6 +344,78 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/surfaceflinger/0031-droidloom-layer-damage.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0032-droidloom-frame-lanes.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0033-droidloom-blast-frame-lanes.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0034-droidloom-direct-app-features.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0035-droidloom-colour-descriptions.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0036-droidloom-producer-pools.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0037-droidloom-lane-end-reasons.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0038-droidloom-video-frame-lanes.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0039-droidloom-dequeue-stall-report.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0040-droidloom-lane-start-backlog.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0041-droidloom-render-engine-on-demand.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0042-droidloom-idle-composition-targets.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0043-droidloom-frame-statistics-off.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0044-droidloom-hidden-task-imports.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0045-droidloom-lanes-carry-composed-frames.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0046-droidloom-lanes-start-at-once.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0047-droidloom-lane-vsync.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/surfaceflinger/0048-droidloom-lane-present-times.patch",
+    ),
+    (
+        "frameworks/native",
         "android/inputflinger/0001-application-token-targeted-injection.patch",
     ),
     (
@@ -357,7 +436,15 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/native",
+        "android/inputflinger/0006-droidloom-host-controllers.patch",
+    ),
+    (
+        "frameworks/native",
         "android/aosp-patches/0023-egl-multifile-cache-value-size.patch",
+    ),
+    (
+        "frameworks/native",
+        "android/aosp-patches/0040-installd-ignore-shared-folders.patch",
     ),
     (
         "",
@@ -421,7 +508,11 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     (
         "frameworks/base",
-        "android/framework/0012-droidloom-no-background-network-restriction.patch",
+        "android/framework/0012-droidloom-host-wake-alarms.patch",
+    ),
+    (
+        "frameworks/base",
+        "android/framework/0013-droidloom-no-background-network-restriction.patch",
     ),
 ];
 #[derive(Serialize, Deserialize)]
@@ -802,6 +893,9 @@ const MESA_PATCHES: &[&str] = &[
     "0024-mesa-ir3-cache-source-identity.patch",
     "0028-mesa-android-app-shader-cache.patch",
 ];
+// Applied after them and left out of the shader cache identity: they only
+// touch Mali, and Adreno games must not compile their shaders again for them.
+const PANFROST_PATCHES: &[&str] = &["0042-mesa-panfrost-g78-g710.patch"];
 /// `work` holds what every product shares (the source projection journal,
 /// Mesa's source and Python modules, ccache and the host Mesa tools);
 /// `inputs` holds what the product's own inputs were prepared into.
@@ -827,7 +921,7 @@ pub fn build_targets(
     // Focused audio/framework builds neither rebuild nor record a translator
     // artifact. Keep existing translator development provenance intact.
     let framework_only = targets == ["services", "libinputflinger"]
-        || targets == ["surfaceflinger"]
+        || targets == ["surfaceflinger", "libgui"]
         || targets == TASK_BACKEND_TARGETS
         || targets == SYSTEM_SERVER_TARGETS;
     let audio_only = targets == AUDIO_TARGETS;
@@ -964,6 +1058,9 @@ pub fn build_targets(
         &mesa.join("src/freedreno/ir3/droidloom_mesa_identity.h"),
         format!("#define DROIDLOOM_MESA_IDENTITY \"{identity}\"\n"),
     )?;
+    for name in PANFROST_PATCHES {
+        p.patch(source, "vendor/droidloom/mesa3d", &repo.join("android/aosp-patches").join(name))?;
+    }
     let cross = mesa.join("android/mesa3d_cross.mk");
     let cross_text = fs::read_to_string(&cross)?;
     let python_assignment = "MESA3D_PYTHONPATH := $(AOSP_ABSOLUTE_PATH)/external/python/mako";
@@ -1059,6 +1156,9 @@ pub fn build_targets(
         .env("JAVA_HOME", source.join("prebuilts/jdk/jdk21/linux-x86"))
         .env("ALLOW_MISSING_DEPENDENCIES", "true")
         .env("SOONG_INCREMENTAL_ANALYSIS", "false")
+        // Soong's analysis takes 13 GB when nothing stops it; about half of
+        // that is in use.
+        .env("GOMEMLIMIT", "8GiB")
         // Links reuse the LTO backend output of unchanged modules: surfaceflinger
         // relinks in 4 s instead of 30 s. Soong caps the cache at 10 GB.
         .env("USE_THINLTO_CACHE", "true")
@@ -1094,7 +1194,7 @@ pub fn build_targets(
     result?;
     if framework_only {
         for name in targets {
-            // A host tool stays in the output tree, where staging runs it.
+            // Хостовый инструмент остаётся в каталоге сборки, откуда его запускает stage.
             if host_output(name).is_some() {
                 continue;
             }
@@ -1106,6 +1206,7 @@ pub fn build_targets(
                     "services" => "system/framework/services.jar",
                     "libinputflinger" => "system/lib64/libinputflinger.so",
                     "surfaceflinger" => "system/bin/surfaceflinger",
+                    "libgui" => "system/lib64/libgui.so",
                     "DroidloomIME" => "system/app/DroidloomIME/DroidloomIME.apk",
                     "DroidloomSystemUIProbe" => "system/framework/DroidloomSystemUIProbe.jar",
                     "DroidloomSystemUI" => {
@@ -1167,6 +1268,16 @@ fn framework_output(name: &str, product: &str) -> Option<PathBuf> {
             };
             Some(PathBuf::from(format!(
                 "soong/.intermediates/frameworks/native/services/surfaceflinger/surfaceflinger/android_{arch}/surfaceflinger"
+            )))
+        }
+        "libgui" => {
+            let variant = match product {
+                "droidloom_x86_64" => "android_x86_64_shared",
+                "droidloom_arm64" => "android_arm64_armv8-a_shared",
+                _ => return None,
+            };
+            Some(PathBuf::from(format!(
+                "soong/.intermediates/frameworks/native/libs/gui/libgui/{variant}/libgui.so"
             )))
         }
         "libinputflinger" => {
@@ -1234,9 +1345,14 @@ fn mirror_directory(source: &Path, destination: &Path) -> Result<()> {
     // Compare contents and timestamp changed copies at projection time instead.
     run(Command::new("rsync")
         .args(["-a", "--checksum", "--no-times", "--delete"])
+        .arg("--delete-excluded")
+        .args(LINUX_ONLY.map(|name| format!("--exclude=/{name}")))
         .arg(format!("{}/", source.display()))
         .arg(destination))
 }
+/// Host programs kept beside Android's graphics code. A source file added to
+/// the Android tree makes Soong analyze all of Android again.
+const LINUX_ONLY: [&str; 2] = ["droidloom-wayland", "droidloom-denial-endpoint"];
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,6 +1564,7 @@ mod tests {
             "android.hardware.graphics.composer3-service.droidloom",
             "droidloom-framework-init",
             "surfaceflinger",
+            "libgui",
             "libinputflinger",
             "services",
             "vendorimage",

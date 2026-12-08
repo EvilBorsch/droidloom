@@ -1,4 +1,4 @@
-//! Package setup and pacman lifecycle integration. No shell interpreter is used.
+//! Package setup, and what a package manager runs around a transaction. No shell interpreter is used.
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,10 @@ const SPEC: &str = "/etc/droidloom/cell.json";
 const STATE: &str = "/etc/droidloom/package-state.json";
 const ENVIRONMENT: &str = "/etc/droidloom/runtime.env";
 const RULE: &str = "/etc/polkit-1/rules.d/49-droidloom.rules";
+/// This helper runs as root for a desktop user, so it finds programs here and
+/// never in the caller's PATH. The last two directories are NixOS's.
+const PATH: &str = "/usr/bin:/usr/sbin:/run/wrappers/bin:/run/current-system/sw/bin";
+const USER_UNIT: &str = "/usr/lib/systemd/user/droidloom.service";
 const HELPER: &str = "/usr/lib/droidloom/droidloom-package-helper";
 const RECIPE: &str = "/usr/share/droidloom/cell-template.json";
 const VERSION: &str = "/usr/share/droidloom/package.json";
@@ -26,7 +30,7 @@ const GAPPS: &str = "/usr/lib/droidloom/addons/gapps";
 #[derive(Parser)]
 #[command(
     version,
-    about = "Configure and maintain a pacman-managed Droidloom installation"
+    about = "Configure and maintain a packaged Droidloom installation"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -58,6 +62,8 @@ enum Action {
     BeforeRemove,
     #[command(hide = true)]
     AfterInstall,
+    #[command(hide = true)]
+    BeforeStart,
 }
 #[derive(Clone, Deserialize, Serialize)]
 struct SetupState {
@@ -87,11 +93,20 @@ fn run(command: &mut Command) -> Result<()> {
     }
     Ok(())
 }
+/// Runs pkexec; 126 and 127 are its own answers, when the command did not run.
+fn run_as_administrator(command: &mut Command) -> Result<()> {
+    match command.status()?.code() {
+        Some(0) => Ok(()),
+        Some(126) => Err("the administrator prompt was dismissed; nothing was changed".into()),
+        Some(127) => Err("administrator rights were refused, or this session has no prompt to ask for them; nothing was changed".into()),
+        _ => Err("setup failed; the reason is above".into()),
+    }
+}
 fn user(uid: u32) -> Result<User> {
     if uid == 0 {
         return Err("Droidloom's desktop owner must be an ordinary user".into());
     }
-    let record = Command::new("/usr/bin/getent")
+    let record = Command::new("getent")
         .args(["passwd", &uid.to_string()])
         .output()?;
     if !record.status.success() {
@@ -110,7 +125,7 @@ fn user(uid: u32) -> Result<User> {
 }
 fn require_root() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
-        return Err("this operation writes root-owned Droidloom configuration or controls its system service; run through pacman or the authenticated setup operation".into());
+        return Err("this operation writes root-owned Droidloom configuration or controls its system service; run through the package manager or the authenticated setup operation".into());
     }
     Ok(())
 }
@@ -188,13 +203,14 @@ fn environment(graphics: &Graphics) -> String {
     }
     text
 }
-/// Google apps start with Android's storage and cannot join it later, so the
-/// first setup selects an installed add-on while Android has never booted on
-/// the storage.
-fn selects_gapps(previous: Option<&Value>, addon: &Path, data: &Path) -> bool {
-    previous.is_none()
-        && addon.is_dir()
-        && fs::read_dir(data.join("data")).map_or(true, |mut entries| entries.next().is_none())
+/// Whether Android has never booted on the storage in `data`.
+fn fresh_storage(data: &Path) -> bool {
+    fs::read_dir(data.join("data")).map_or(true, |mut entries| entries.next().is_none())
+}
+/// Google apps start with Android's storage and cannot join it later, so setup
+/// selects an installed add-on while Android has never booted on the storage.
+fn selects_gapps(spec: &Value, addon: &Path, data: &Path) -> bool {
+    spec.get("gapps_dir").is_none() && addon.is_dir() && fresh_storage(data)
 }
 fn configuration(
     mut recipe: Value,
@@ -245,6 +261,53 @@ fn configuration(
     spec.validate()?;
     Ok(recipe)
 }
+/// Whether the configuration renders as `wanted`.
+fn is_current(spec: &Value, wanted: &Graphics) -> bool {
+    fs::read_to_string(ENVIRONMENT).ok().as_deref() == Some(environment(wanted).as_str())
+        && spec["render_node"] == json!(wanted.render_node)
+        && spec["graphics_backend"] == json!(wanted.backend)
+}
+/// The first start makes Droidloom start with the session from then on: the
+/// link Settings' Android switch sets. Done once, so turning it off lasts.
+fn start_at_login(home: &Path) -> Result<()> {
+    let folder = |variable: &str, default: &str| {
+        std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default))
+    };
+    let done = folder("XDG_STATE_HOME", ".local/state").join("droidloom/starts-at-login");
+    // NixOS has the unit elsewhere; its module does this.
+    if done.exists() || !Path::new(USER_UNIT).exists() {
+        return Ok(());
+    }
+    let wants = folder("XDG_CONFIG_HOME", ".config").join("systemd/user/graphical-session.target.wants");
+    fs::create_dir_all(&wants)?;
+    match std::os::unix::fs::symlink(USER_UNIT, wants.join("droidloom.service")) {
+        Ok(()) => eprintln!("Droidloom now starts with your session. To turn that off: systemctl --user disable droidloom.service"),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::create_dir_all(done.parent().ok_or("state folder has no parent")?)?;
+    fs::write(done, "")?;
+    Ok(())
+}
+/// Render nodes can trade numbers between boots when there are several GPUs.
+/// rpm-ostree and NixOS change the package without running `after_install`.
+fn before_start() -> Result<()> {
+    require_root()?;
+    let sys = Path::new("/sys/class/drm");
+    let Some(spec) = optional_json(Path::new(SPEC))? else {
+        return Ok(());
+    };
+    let version = read_json(Path::new(VERSION))?;
+    let updated =
+        optional_json(Path::new(STATE))?.is_some_and(|state| state["version"] != version);
+    if !updated
+        && (HostGpu::list(sys)?.len() < 2
+            || is_current(&spec, &graphics(sys, &chosen_gpu(Some(&spec))?)?))
+    {
+        return Ok(());
+    }
+    setup(owner(&spec)?, None, None, None, true)
+}
 fn prepare() -> Result<()> {
     let uid = unsafe { libc::getuid() };
     let account = user(uid)?;
@@ -264,10 +327,7 @@ fn prepare() -> Result<()> {
         .transpose()?;
     let wanted = graphics(Path::new("/sys/class/drm"), &chosen_gpu(previous.as_ref())?)?;
     let configured = fs::read_to_string(ENVIRONMENT).ok();
-    let current = configured.as_deref() == Some(environment(&wanted).as_str())
-        && previous.as_ref().is_some_and(|s| {
-            s["render_node"] == json!(wanted.render_node) && s["graphics_backend"] == json!(wanted.backend)
-        });
+    let current = previous.as_ref().is_some_and(|spec| is_current(spec, &wanted));
     if state
         .as_ref()
         .is_some_and(|s| s.uid == uid && s.version == version)
@@ -276,7 +336,7 @@ fn prepare() -> Result<()> {
         // Polkit's rules directory is intentionally not traversable by an
         // ordinary user. The root-owned state is published after the rule.
         eprintln!("Droidloom graphics: {wanted}.");
-        return Ok(());
+        return start_at_login(&account.home);
     }
     if previous.is_some() && configured.is_some() && !current {
         eprintln!("The host's GPUs changed since Droidloom was set up. Now: {wanted}.");
@@ -307,29 +367,15 @@ fn prepare() -> Result<()> {
     eprintln!(
         "That system service needs root to create Android namespaces, mount the image files, and configure Droidloom's network connection."
     );
-    let status = Command::new("/usr/bin/pkexec")
+    run_as_administrator(Command::new("pkexec")
         .arg(HELPER)
         .args(["setup", "--uid"])
         .arg(uid.to_string())
         .arg("--data-home")
         .arg(data_home)
         .arg("--state-home")
-        .arg(state_home)
-        .status()?;
-    authenticated_setup(status.code())
-}
-/// What pkexec's status says of the setup it was asked to run. 126 and 127
-/// are pkexec's own (pkexec(1)): the authentication dialog was dismissed, or
-/// authorization was not obtained, which is also what happens without an
-/// authentication agent. Any other failure is the setup's, which said why.
-fn authenticated_setup(code: Option<i32>) -> Result<()> {
-    match code {
-        Some(0) => Ok(()),
-        Some(126) => Err("the administrator authentication was dismissed; Droidloom was not set up".into()),
-        Some(127) => Err("administrator authentication did not succeed (refused, or no authentication agent in this session); Droidloom was not set up".into()),
-        Some(code) => Err(format!("the setup ended with status {code}; Droidloom was not set up").into()),
-        None => Err("the setup was killed; Droidloom was not set up".into()),
-    }
+        .arg(state_home))?;
+    start_at_login(&account.home)
 }
 fn setup(
     uid: u32,
@@ -370,8 +416,13 @@ fn setup(
         &graphics,
     )?;
     let data = PathBuf::from(spec["data_dir"].as_str().unwrap());
-    if selects_gapps(previous.as_ref(), Path::new(GAPPS), &data) {
+    if selects_gapps(&spec, Path::new(GAPPS), &data) {
         spec["gapps_dir"] = json!(GAPPS);
+    } else if spec.get("gapps_dir").is_none() && Path::new(GAPPS).is_dir() {
+        println!(
+            "Google apps are installed but not active: Android already started on {} without them, and they need storage where Android never started. To start over with them, stop Droidloom, move that folder aside (it is kept as it is), then reinstall droidloom-gapps",
+            data.display()
+        );
     }
     let data = data.as_path();
     root_directory(data, 0o700)?;
@@ -400,10 +451,7 @@ fn setup(
     atomic_write(Path::new(ENVIRONMENT), environment(&graphics).as_bytes(), 0o644)?;
     atomic_write(Path::new(RULE), rule.as_bytes(), 0o644)?;
     atomic_write(Path::new(STATE), &serde_json::to_vec_pretty(&state)?, 0o644)?;
-    println!(
-        "Droidloom is configured for {}. Automatic startup remains disabled.",
-        account.name
-    );
+    println!("Droidloom is configured for {}.", account.name);
     println!("Droidloom graphics (GPU choice {choice}): {graphics}.");
     Ok(())
 }
@@ -430,7 +478,7 @@ fn gpu(choice: Option<GpuChoice>) -> Result<()> {
     }
     eprintln!("GPU choice {choice}: {graphics}.");
     eprintln!("Administrator authentication is needed to write {SPEC} and {ENVIRONMENT}.");
-    run(Command::new("/usr/bin/pkexec")
+    run_as_administrator(Command::new("pkexec")
         .arg(HELPER)
         .args(["setup", "--uid"])
         .arg(uid.to_string())
@@ -439,22 +487,11 @@ fn gpu(choice: Option<GpuChoice>) -> Result<()> {
     println!("Restart Droidloom to use it: droidloomctl restart");
     Ok(())
 }
-/// runuser is /usr/bin/runuser on Arch Linux but /usr/sbin/runuser on Debian
-/// and Ubuntu, which have not merged sbin into bin. This helper runs as root,
-/// so it takes runuser only from these two system paths, never from PATH.
-fn runuser() -> Result<&'static str> {
-    for path in ["/usr/bin/runuser", "/usr/sbin/runuser"] {
-        if Path::new(path).is_file() {
-            return Ok(path);
-        }
-    }
-    Err("runuser is in neither /usr/bin nor /usr/sbin".into())
-}
 fn user_command(uid: u32, executable: &str) -> Result<Command> {
     let account = user(uid)?;
-    let mut command = Command::new(runuser()?);
+    let mut command = Command::new("runuser");
     command
-        .args(["-u", &account.name, "--", "/usr/bin/env"])
+        .args(["-u", &account.name, "--", "env"])
         .arg(format!("XDG_RUNTIME_DIR=/run/user/{uid}"))
         .arg(format!(
             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"
@@ -471,7 +508,7 @@ fn stop_runtime(spec: Option<&Value>) -> Result<()> {
         .and_then(|v| u32::try_from(v).ok())
     {
         if Path::new(&format!("/run/user/{uid}/bus")).exists() {
-            run(user_command(uid, "/usr/bin/systemctl")?.args([
+            run(user_command(uid, "systemctl")?.args([
                 "--user",
                 "stop",
                 "droidloom.service",
@@ -479,8 +516,8 @@ fn stop_runtime(spec: Option<&Value>) -> Result<()> {
             ]))?;
         }
     }
-    run(Command::new("/usr/bin/systemctl").args(["stop", "droidloomd.service"]))?;
-    let result = Command::new("/usr/bin/systemctl")
+    run(Command::new("systemctl").args(["stop", "droidloomd.service"]))?;
+    let result = Command::new("systemctl")
         .args([
             "show",
             "--property=ActiveState",
@@ -502,8 +539,8 @@ fn before(remove: bool) -> Result<()> {
         if let Some(value) = optional_json(Path::new(STATE))? {
             let state: SetupState = serde_json::from_value(value)?;
             let account = user(state.uid)?;
-            run(Command::new(runuser()?)
-                .args(["-u", &account.name, "--", "/usr/bin/env"])
+            run(Command::new("runuser")
+                .args(["-u", &account.name, "--", "env"])
                 .arg(format!("XDG_DATA_HOME={}", state.data_home.display()))
                 .arg(format!("XDG_STATE_HOME={}", state.state_home.display()))
                 .args(["/usr/bin/droidloom-applications", "--remove-managed"]))?;
@@ -521,15 +558,17 @@ fn before(remove: bool) -> Result<()> {
     }
     Ok(())
 }
+fn owner(spec: &Value) -> Result<u32> {
+    Ok(u32::try_from(
+        spec["host_uid"]
+            .as_u64()
+            .ok_or("invalid existing desktop owner")?,
+    )?)
+}
 fn after_install() -> Result<()> {
     require_root()?;
     if let Some(spec) = optional_json(Path::new(SPEC))? {
-        let uid = u32::try_from(
-            spec["host_uid"]
-                .as_u64()
-                .ok_or("invalid existing desktop owner")?,
-        )?;
-        setup(uid, None, None, None, true)?;
+        setup(owner(&spec)?, None, None, None, true)?;
     }
     println!("Droidloom is installed and stopped. Run droidloomctl start as your desktop user.");
     println!(
@@ -550,9 +589,12 @@ fn execute() -> Result<()> {
         Action::BeforeUpgrade => before(false),
         Action::BeforeRemove => before(true),
         Action::AfterInstall => after_install(),
+        Action::BeforeStart => before_start(),
     }
 }
 fn main() {
+    // SAFETY: no other thread exists yet.
+    unsafe { std::env::set_var("PATH", PATH) };
     if let Err(error) = execute() {
         eprintln!("Droidloom package setup failed: {error}");
         std::process::exit(1);
@@ -601,17 +643,18 @@ mod tests {
         assert!(configuration(recipe(), Some(&previous), 1000, &GpuChoice::Auto, &drm(128)).is_err());
     }
     #[test]
-    fn first_setup_selects_installed_gapps_for_fresh_storage_only() {
+    fn setup_selects_installed_gapps_for_fresh_storage_only() {
         let root = tempfile::tempdir().unwrap();
         let (addon, data) = (root.path().join("gapps"), root.path().join("storage"));
-        assert!(!selects_gapps(None, &addon, &data));
+        let spec = json!({});
+        assert!(!selects_gapps(&spec, &addon, &data));
         fs::create_dir(&addon).unwrap();
-        assert!(selects_gapps(None, &addon, &data));
+        assert!(selects_gapps(&spec, &addon, &data));
         fs::create_dir_all(data.join("data")).unwrap();
-        assert!(selects_gapps(None, &addon, &data));
-        assert!(!selects_gapps(Some(&json!({})), &addon, &data));
+        assert!(selects_gapps(&spec, &addon, &data));
+        assert!(!selects_gapps(&json!({"gapps_dir": GAPPS}), &addon, &data));
         fs::create_dir(data.join("data/system")).unwrap();
-        assert!(!selects_gapps(None, &addon, &data));
+        assert!(!selects_gapps(&spec, &addon, &data));
     }
     #[test]
     fn gpu_choice_reaches_the_spec_and_the_server() {
@@ -638,15 +681,6 @@ mod tests {
         assert_eq!((&spec["graphics_backend"], &spec["gpu"]), (&json!("drm"), &json!("amd")));
         assert_eq!(chosen_gpu(Some(&spec)).unwrap(), amd);
         assert_eq!(chosen_gpu(None).unwrap(), GpuChoice::Auto);
-    }
-    #[test]
-    fn prepare_says_why_pkexec_ran_no_setup() {
-        assert!(authenticated_setup(Some(0)).is_ok());
-        let said = |code| authenticated_setup(code).unwrap_err().to_string();
-        assert!(said(Some(126)).contains("dismissed"));
-        assert!(said(Some(127)).contains("did not succeed"));
-        assert!(said(Some(1)).contains("status 1"));
-        assert!(said(None).contains("killed"));
     }
     #[test]
     fn setup_rejects_root_and_data_path_escape() {

@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use droidloom_contracts::applications::application_id;
 use droidloom_supervisor::control::{
-    AndroidApplication, ControlRequest, DEFAULT_CONTROL_SOCKET, parse_launch_resolution, request,
+    AndroidApplication, ControlRequest, DEFAULT_CONTROL_SOCKET, link_scheme,
+    parse_launch_resolution, request,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -25,13 +26,12 @@ const MANIFEST_SCHEMA: u32 = 1;
 const ICON_SIZE: u32 = 128;
 const MAX_ICON_BYTES: usize = 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-/// Android's own applications live in these packages. The list Android sends
-/// carries no other sign of belonging to its system image.
+/// Системные приложения Android живут в этих пакетах; отдельного флага в списке
+/// каталога нет.
 const PLATFORM_PACKAGES: &str = "com.android.";
-/// Google's Chrome and Play Store use the platform's prefix, yet a person
-/// installs them.
+/// Chrome и Play Store используют тот же префикс, но их устанавливает пользователь.
 const INSTALLED_PACKAGES: [&str; 2] = ["com.android.chrome", "com.android.vending"];
-/// What a platform application's launcher name ends with.
+/// Суффикс для системных приложений Android в списке запуска.
 const PLATFORM_MARK: &str = " (Android)";
 
 /// User-owned paths used by the catalog reconciler.
@@ -317,6 +317,7 @@ pub fn reconcile(
         applications: applications.len(),
         ..ReconcileSummary::default()
     };
+    let host = host_schemes(&paths.applications);
     let mut live_desktops = BTreeSet::new();
     let mut live_icons = BTreeSet::new();
 
@@ -390,6 +391,7 @@ pub fn reconcile(
             application,
             source.user(),
             has_icon.then_some(icon_name.as_str()),
+            &host,
         );
         if let Some(resolution) = resolution {
             desktop = with_launch_resolution(desktop, &resolution);
@@ -416,6 +418,9 @@ pub fn reconcile(
     summary.entries_removed += remove_stale(&paths.icons, "png", &live_icons)?;
     let encoded = serde_json::to_vec_pretty(&current)?;
     let _ = write_if_changed(&paths.manifest, &encoded)?;
+    if summary.changed() {
+        refresh_icon_theme(&paths.icons);
+    }
     Ok(summary)
 }
 
@@ -640,10 +645,48 @@ fn with_launch_resolution(desktop: String, resolution: &str) -> String {
     result
 }
 
-/// The name the launcher shows. Android's own Settings, Files or Contacts
-/// carry the names of the host's applications, and a launcher with two of a
-/// name does not tell them apart, so theirs end in "(Android)". What a person
-/// installed keeps Android's label.
+/// Link schemes the host's own applications open. An entry in the user's folder
+/// wins over the system's, so Android would otherwise take their links.
+fn host_schemes(applications: &Path) -> BTreeSet<String> {
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|directories| !directories.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::iter::once(applications.to_owned())
+        .chain(std::env::split_paths(&system).map(|path| path.join("applications")))
+        .filter_map(|directory| fs::read_to_string(directory.join("mimeinfo.cache")).ok())
+        .flat_map(|cache| cached_schemes(&cache))
+        .collect()
+}
+
+fn cached_schemes(cache: &str) -> Vec<String> {
+    cache
+        .lines()
+        .filter_map(|line| line.strip_prefix("x-scheme-handler/")?.split_once('='))
+        .filter(|(_, entries)| {
+            entries
+                .split(';')
+                .any(|entry| !entry.is_empty() && !entry.starts_with("droidloom-"))
+        })
+        .map(|(scheme, _)| scheme.to_owned())
+        .collect()
+}
+
+/// Desktops find the application for a link in this folder's cache, so it is
+/// renewed whenever an entry changed.
+pub fn refresh_link_handlers(applications: &Path) {
+    match std::process::Command::new("update-desktop-database")
+        .arg("--quiet")
+        .arg(applications)
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("droidloom-applications: link handlers not refreshed: {status}"),
+        Err(error) => eprintln!("droidloom-applications: link handlers not refreshed: {error}"),
+    }
+}
+
+/// Имя приложения в лаунчере: системным приложениям Android («Настройки»,
+/// «Файлы») добавляем суффикс `(Android)`, чтобы отличать их от приложений хоста.
 fn launcher_name(application: &AndroidApplication) -> Cow<'_, str> {
     let label = application.name.trim_end();
     let platform = application.package.starts_with(PLATFORM_PACKAGES)
@@ -655,10 +698,26 @@ fn launcher_name(application: &AndroidApplication) -> Cow<'_, str> {
     }
 }
 
-fn desktop_entry(application: &AndroidApplication, user: u32, icon: Option<&str>) -> String {
+fn desktop_entry(
+    application: &AndroidApplication,
+    user: u32,
+    icon: Option<&str>,
+    host: &BTreeSet<String>,
+) -> String {
     let icon = icon.unwrap_or("application-x-executable");
+    let links: String = application
+        .schemes
+        .iter()
+        .filter(|scheme| link_scheme(scheme) && !host.contains(*scheme))
+        .map(|scheme| format!("x-scheme-handler/{scheme};"))
+        .collect();
+    let (uri, links) = if links.is_empty() {
+        ("", links)
+    } else {
+        (" %u", format!("MimeType={links}\n"))
+    };
     format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nComment=Android application via Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}\nIcon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass={}\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n",
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nComment=Android application via Droidloom\nTryExec=/usr/bin/droidloomctl\nExec=/usr/bin/droidloomctl launch {} --component {} --user {}{uri}\nIcon={}\n{links}Terminal=false\nStartupNotify=true\nCategories=X-Droidloom;\nStartupWMClass={}\nX-Droidloom-Managed=true\nX-Droidloom-Package={}\nX-Droidloom-Component={}\nX-Droidloom-User={}\n",
         escape_desktop_value(&launcher_name(application)),
         application.package,
         application.component,
@@ -705,6 +764,20 @@ fn read_manifest(path: &Path) -> Result<Manifest, CatalogError> {
         return Ok(Manifest::default());
     }
     Ok(manifest)
+}
+
+/// GTK desktops read a theme's icon cache, and look for new icons, only by the
+/// theme folder's own time. Writing into `128x128/apps` leaves that unchanged,
+/// so new icons stayed unseen. Without it they appear at the next login.
+fn refresh_icon_theme(icons: &Path) {
+    let Some(theme) = icons.ancestors().nth(2) else {
+        return;
+    };
+    if let Err(error) = fs::File::open(theme)
+        .and_then(|directory| directory.set_modified(std::time::SystemTime::now()))
+    {
+        eprintln!("droidloom-applications: icon theme not refreshed: {error}");
+    }
 }
 
 fn create_directory(path: &Path) -> Result<(), CatalogError> {
@@ -849,6 +922,7 @@ mod tests {
             package: package.into(),
             component: component.into(),
             icon_key: icon_key.into(),
+            schemes: Vec::new(),
         }
     }
 
@@ -858,6 +932,18 @@ mod tests {
             root.join("data/icons/hicolor/128x128/apps"),
             root.join("state/droidloom/application-catalog-v1.json"),
         )
+    }
+
+    #[test]
+    fn new_icons_mark_the_icon_theme_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let theme = root.path().join("hicolor");
+        let icons = theme.join("128x128/apps");
+        fs::create_dir_all(&icons).unwrap();
+        let past = std::time::SystemTime::UNIX_EPOCH;
+        fs::File::open(&theme).unwrap().set_modified(past).unwrap();
+        super::refresh_icon_theme(&icons);
+        assert!(fs::metadata(&theme).unwrap().modified().unwrap() > past);
     }
 
     #[test]
@@ -1100,17 +1186,23 @@ mod tests {
             "org.mozilla.firefox/.App",
             "one",
         );
-        let entry = desktop_entry(&application, 0, Some("droidloom-icon"));
+        let entry = desktop_entry(&application, 0, Some("droidloom-icon"), &BTreeSet::new());
         assert!(entry.contains("Name=Firefox\\nAndroid"));
         assert!(entry.contains(
             "Exec=/usr/bin/droidloomctl launch org.mozilla.firefox --component org.mozilla.firefox/.App --user 0"
         ));
         assert!(!entry.contains("droidloomctl start"));
+        assert!(!entry.contains("MimeType"));
     }
 
     fn entry_name(name: &str, package: &str) -> String {
         let component = format!("{package}/.Main");
-        let entry = desktop_entry(&application(name, package, &component, "one"), 0, None);
+        let entry = desktop_entry(
+            &application(name, package, &component, "one"),
+            0,
+            None,
+            &BTreeSet::new(),
+        );
         let names: Vec<_> = entry
             .lines()
             .filter_map(|line| line.strip_prefix("Name="))
@@ -1121,7 +1213,6 @@ mod tests {
 
     #[test]
     fn androids_own_applications_are_marked_and_installed_ones_are_not() {
-        // The platform's applications share their names with the host's.
         assert_eq!(
             entry_name("Settings", "com.android.settings"),
             "Settings (Android)"
@@ -1130,19 +1221,15 @@ mod tests {
             entry_name("Files", "com.android.documentsui"),
             "Files (Android)"
         );
-        // Android's label in another language keeps its own words.
         assert_eq!(
             entry_name("Настройки", "com.android.settings"),
             "Настройки (Android)"
         );
 
-        // What a person installed keeps Android's label.
         assert_eq!(entry_name("F-Droid", "org.fdroid.fdroid"), "F-Droid");
         assert_eq!(entry_name("VLC", "org.videolan.vlc"), "VLC");
         assert_eq!(entry_name("Settings", "org.example.settings"), "Settings");
-        // A longer first name than the platform's is another publisher's.
         assert_eq!(entry_name("Files", "com.androidfiles.app"), "Files");
-        // Google's own, under the platform's prefix.
         assert_eq!(entry_name("Chrome", "com.android.chrome"), "Chrome");
         assert_eq!(
             entry_name("Play Store", "com.android.vending"),
@@ -1160,7 +1247,6 @@ mod tests {
             entry_name("Settings (Android) ", "com.android.settings"),
             "Settings (Android) "
         );
-        // The mark follows the label, not the space Android left after it.
         assert_eq!(
             entry_name("Clock ", "com.android.deskclock"),
             "Clock (Android)"
@@ -1169,7 +1255,6 @@ mod tests {
             entry_name("Files\nand folders\\", "com.android.documentsui"),
             "Files\\nand folders\\\\ (Android)"
         );
-        // "Android" elsewhere in a label is not the mark.
         assert_eq!(
             entry_name("Android System WebView", "com.android.webview"),
             "Android System WebView (Android)"
@@ -1199,7 +1284,6 @@ mod tests {
         };
         assert_eq!(reconcile(&paths, &mut source).unwrap().launchers_updated, 2);
 
-        // The entry as the catalog wrote it before, with a kept resolution.
         let path = paths.applications.join(format!(
             "droidloom-{}.desktop",
             application_id(0, &settings.component)
@@ -1219,6 +1303,24 @@ mod tests {
         assert!(rewritten.contains("Name=Settings (Android)\n"));
         assert!(rewritten.contains("--user 0 --resolution 1280x800\n"));
         assert!(!reconcile(&paths, &mut source).unwrap().changed());
+    }
+
+    #[test]
+    fn entries_take_the_links_no_host_application_opens() {
+        let host = cached_schemes(
+            "[MIME Cache]\ntext/html=firefox.desktop;\n\
+             x-scheme-handler/mailto=thunderbird.desktop;droidloom-a.desktop;\n\
+             x-scheme-handler/tg=droidloom-a.desktop;\n",
+        )
+        .into_iter()
+        .collect();
+        let mut application = application("Chat", "org.chat", "org.chat/.App", "one");
+        application.schemes = ["https", "mailto", "tg", "bad;name", "org.chat"]
+            .map(Into::into)
+            .into();
+        let entry = desktop_entry(&application, 0, None, &host);
+        assert!(entry.contains("\nMimeType=x-scheme-handler/tg;x-scheme-handler/org.chat;\n"));
+        assert!(entry.contains("launch org.chat --component org.chat/.App --user 0 %u\n"));
     }
 
     #[test]

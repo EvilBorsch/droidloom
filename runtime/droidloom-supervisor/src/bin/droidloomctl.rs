@@ -6,19 +6,17 @@ use std::{
     env, fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use droidloom_supervisor::boot_notice::BootNotice;
+use droidloom_supervisor::boot_notice::{BootNotice, notify};
 use droidloom_supervisor::control::{
-    AndroidApplication, ControlRequest, ControlResponse, DEFAULT_CELL_SPEC,
-    DEFAULT_CONTROL_SOCKET, request, request_with_progress,
+    ControlError, ControlRequest, ControlResponse, DEFAULT_CELL_SPEC, DEFAULT_CONTROL_SOCKET,
+    found_stopped, install_apk_with_progress, request, request_with_progress,
 };
-use droidloom_supervisor::desktop_notice::DesktopNotice;
-use droidloom_supervisor::on_demand::{self, START_LOCK_TIMEOUT, StartLock};
 use droidloom_window_policy::{
     LogicalSize, SessionMode, WindowPolicyPaths, WindowPolicyStore, WindowPreference,
 };
@@ -42,15 +40,14 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Install a standalone APK, updating an existing app while retaining its data.
-    /// A stopped Droidloom is started first, and set up first if it never was.
+    /// Starts Droidloom first when it is stopped.
     Install {
         /// Host path to a standalone APK (split APK bundles are unsupported).
         apk: PathBuf,
         /// Android user identifier.
         #[arg(long, default_value_t = 0)]
         user: u32,
-        /// Show how the install goes, and which app it installed, in a
-        /// desktop notification (for the desktop entry that opens APK files).
+        /// Show the progress and the result as a desktop notification.
         #[arg(long)]
         notify: bool,
     },
@@ -72,7 +69,7 @@ enum Command {
         #[arg(long, default_value = DEFAULT_CELL_SPEC)]
         spec: PathBuf,
     },
-    /// Update a source installation, or show pacman package-update instructions.
+    /// Update a source installation.
     Update {
         /// Discard updater-owned build outputs before rebuilding.
         #[arg(long)]
@@ -139,10 +136,12 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=2000))]
         lines: u32,
     },
-    /// Launch one Android application in the boot-managed runtime.
+    /// Launch one Android application, starting Droidloom first when it is stopped.
     Launch {
         /// Android package name.
         package: String,
+        /// Link to open in the app, as tg://resolve?domain=NAME.
+        uri: Option<String>,
         /// Optional flattened PACKAGE/ACTIVITY component.
         #[arg(long)]
         component: Option<String>,
@@ -162,8 +161,8 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         user: u32,
     },
-    /// Persist Android's density, warming the runtime if needed: the
-    /// built-in display's, and every window's per unit of output scale.
+    /// Persist Android's density per unit of output scale, for its display
+    /// and every window, warming the runtime if needed.
     Dpi {
         /// Android density in dots per inch at output scale 1.
         dpi: u32,
@@ -266,26 +265,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Dpi { dpi, .. } => Some(dpi),
         _ => None,
     };
-    // A desktop entry's launch starts a stopped Droidloom, as `start` does.
-    let start_on_demand = !cli.cell
-        && cli.socket == Path::new(DEFAULT_CONTROL_SOCKET)
-        && matches!(&cli.command, Command::Launch { spec, .. } if spec == Path::new(DEFAULT_CELL_SPEC));
     let wait_after_start = !cli.cell
         && matches!(
             cli.command,
             Command::Start { no_wait: false, .. } | Command::Restart { no_wait: false, .. }
         );
+    // Only the session's own Droidloom is started for a request.
+    let start_stopped = !cli.cell && cli.socket == PathBuf::from(DEFAULT_CONTROL_SOCKET);
     let mut response = if let Command::Install { apk, user, notify } = &cli.command {
-        if cli.cell || cli.socket != Path::new(DEFAULT_CONTROL_SOCKET) {
-            droidloom_supervisor::control::install_apk_with_progress(
-                &cli.socket,
-                apk,
-                *user,
-                &mut report,
-            )?
-        } else {
-            install_starting_droidloom(cli.json, apk, *user, *notify)?
+        let notice = notify.then(|| InstallNotice::new(apk));
+        let answer = with_android(start_stopped, cli.json, &mut || {
+            install_apk_with_progress(&cli.socket, apk, *user, &mut report)
+        });
+        if let Some(notice) = notice {
+            notice.finish(&answer);
         }
+        answer?
     } else {
         let control_request = match cli.command {
             Command::Install { .. } => unreachable!("handled with its APK file descriptor"),
@@ -295,7 +290,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Gpu { .. } => unreachable!("handled by package setup"),
             Command::Update { clean, build_only } => {
                 if PathBuf::from("/usr/share/droidloom/package.json").is_file() {
-                    return Err("Droidloom is managed by pacman. Install the new package pair with sudo pacman -U, or build it with cargo run --locked -j 1 -p droidloom-package -- build. Sudo is needed only to replace package-owned system files and update pacman's database.".into());
+                    return Err("Droidloom came as a package; your package manager updates it.".into());
                 }
                 let mut command = droidloom_cpu_placement::command("/usr/bin/droidloom-update");
                 if clean {
@@ -340,6 +335,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             Command::Launch {
                 package,
+                uri,
                 component,
                 resolution,
                 user,
@@ -349,6 +345,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 package,
                 component,
                 resolution,
+                uri,
                 user,
             },
             Command::Applications { user } => ControlRequest::ListApplications { user },
@@ -413,10 +410,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             response?
-        } else if start_on_demand {
-            launch_starting_droidloom(cli.json, &control_request)?
         } else {
-            request_with_progress(&cli.socket, &control_request, &mut report)?
+            let launch = matches!(&control_request, ControlRequest::Launch { spec, .. }
+                if spec == &PathBuf::from(DEFAULT_CELL_SPEC));
+            with_android(start_stopped && launch, cli.json, &mut || {
+                request_with_progress(&cli.socket, &control_request, &mut report)
+            })?
         }
     };
     if response.ok && wait_after_start {
@@ -429,7 +428,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("neither XDG_CONFIG_HOME nor HOME is an absolute path")?;
         set_dpi_per_scale(&file, dpi)?;
         response.message = format!(
-            "{}; windows get {dpi} dpi per unit of output scale ({})",
+            "{}; Android's display and windows get {dpi} dpi per unit of output scale ({})",
             response.message,
             file.display()
         );
@@ -555,7 +554,7 @@ fn set_dpi_per_scale(file: &std::path::Path, dpi: u32) -> Result<(), Box<dyn std
 /// GPU choice is package setup's: it rewrites the root-owned configuration.
 fn gpu(choice: Option<&droidloom_supervisor::host_gpu::GpuChoice>) -> Result<(), Box<dyn std::error::Error>> {
     if !PathBuf::from("/usr/share/droidloom/package.json").is_file() {
-        return Err("choosing the GPU needs the pacman package; a source installation reads \"gpu\" from /etc/droidloom/cell.json at droidloomctl update".into());
+        return Err("choosing the GPU needs the installed package; a source installation reads \"gpu\" from /etc/droidloom/cell.json at droidloomctl update".into());
     }
     let mut command = droidloom_cpu_placement::command("/usr/lib/droidloom/droidloom-package-helper");
     command.arg("gpu");
@@ -568,218 +567,68 @@ fn gpu(choice: Option<&droidloom_supervisor::host_gpu::GpuChoice>) -> Result<(),
     Ok(())
 }
 
-/// Launches an application, first starting Droidloom if it is stopped: the
-/// person stopped it, or has not started it in this session. The start is
-/// `droidloomctl start`'s, which keeps the session's window mode and does not
-/// enable the service; of several launches at once, one starts Droidloom.
-fn launch_starting_droidloom(
-    json: bool,
-    launch: &ControlRequest,
-) -> Result<ControlResponse, Box<dyn std::error::Error>> {
-    let report = |message: &str| {
-        if !json {
-            eprintln!("{message}");
-        }
-    };
-    on_demand::launch(
-        &mut || {
-            request_with_progress(Path::new(DEFAULT_CONTROL_SOCKET), launch, &mut |message| {
-                report(message);
-            })
-        },
-        &mut || {
-            if !Path::new(DEFAULT_CELL_SPEC).is_file() {
-                return Err(format!("Droidloom is not running, and it is not set up on this computer ({DEFAULT_CELL_SPEC} is missing). Run `droidloomctl start` in a terminal to set it up.").into());
-            }
-            report("Droidloom is not running; starting it for this launch...");
-            Ok(StartLock::acquire(
-                &session_directory()?,
-                START_LOCK_TIMEOUT,
-                &mut || report("Another launch is already starting Droidloom; waiting for it..."),
-            )?)
-        },
-        &mut || {
-            report(session_lifecycle("start", json, None, false)?);
-            Ok(())
-        },
-    )
-}
-
-/// What an install changed in Android's launcher list.
-#[derive(Debug, Eq, PartialEq)]
-enum Installed {
-    /// An app that was not there, by the name of its launcher entry.
-    New(String),
-    /// An app that was there: an entry's icon key, which carries the
-    /// package's last update time, changed.
-    Updated(String),
-    /// No entry changed: the app has none, or the list could not be read.
-    Unlisted,
-}
-
-impl Installed {
-    /// The first entry of `after` that `before` lacks or had with another
-    /// icon key; new when `before` had nothing of its package.
-    fn between(before: &[AndroidApplication], after: &[AndroidApplication]) -> Self {
-        let changed = after.iter().find(|entry| {
-            !before.iter().any(|old| {
-                old.component == entry.component && old.icon_key == entry.icon_key
-            })
-        });
-        match changed {
-            Some(entry) if before.iter().any(|old| old.package == entry.package) => {
-                Self::Updated(entry.name.clone())
-            }
-            Some(entry) => Self::New(entry.name.clone()),
-            None => Self::Unlisted,
-        }
-    }
-
-    /// The notification's title and text for `file`.
-    fn summary(&self, file: &str) -> (String, &'static str) {
-        match self {
-            Self::New(name) => (format!("Installed {name}"), "It is in the app list."),
-            Self::Updated(name) => (format!("Updated {name}"), "Its data was kept."),
-            Self::Unlisted => (
-                format!("Installed {file}"),
-                "Android shows no app icon for it.",
-            ),
-        }
-    }
-}
-
-/// How long the notification of an install that worked stays; one that
-/// failed stays until dismissed.
-const RESULT_SHOWN_MS: u32 = 10_000;
-
-/// Installs an APK the person opened, first starting Droidloom if it is
-/// stopped, and setting it up if it never was, as `start` does (setup asks
-/// for an administrator through polkit's agent). The answer names the app it
-/// installed; with `notify` a desktop notification follows the install and
-/// ends with that, or with why it failed.
-fn install_starting_droidloom(
-    json: bool,
-    apk: &Path,
-    user: u32,
-    notify: bool,
-) -> Result<ControlResponse, Box<dyn std::error::Error>> {
-    let file = apk.file_name().map_or_else(
-        || apk.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let notice = notify.then(DesktopNotice::new);
-    let title = format!("Installing {file}");
-    let step = |body: &str| {
-        if let Some(notice) = &notice {
-            notice.show(&title, body, 0);
-        }
-    };
-    let result = install_naming_app(json, apk, user, &step);
-    match (&notice, &result) {
-        (Some(notice), Ok((_, installed))) => {
-            let (summary, body) = installed.summary(&file);
-            notice.show(&summary, body, RESULT_SHOWN_MS);
-        }
-        (Some(notice), Err(error)) => {
-            let why = error.to_string();
-            notice.show(
-                &format!("Could not install {file}"),
-                why.lines().next().unwrap_or_default(),
-                0,
-            );
-        }
-        (None, _) => {}
-    }
-    let (mut response, installed) = result?;
-    let (summary, body) = installed.summary(&file);
-    response.message = format!("{summary}. {body}");
-    Ok(response)
-}
-
-fn install_naming_app(
-    json: bool,
-    apk: &Path,
-    user: u32,
-    step: &dyn Fn(&str),
-) -> Result<(ControlResponse, Installed), Box<dyn std::error::Error>> {
-    let socket = Path::new(DEFAULT_CONTROL_SOCKET);
-    let report = |message: &str| {
-        if !json {
-            eprintln!("{message}");
-        }
-    };
-    // What is no APK is refused before Android starts for it.
-    droidloom_supervisor::control::validate_apk(apk)?;
-    let list = ControlRequest::ListApplications { user };
-    // The launcher list before the install; reading it finds Droidloom
-    // stopped as a launch does, and starts it the same way.
-    let before = on_demand::launch(
-        &mut || request_with_progress(socket, &list, &mut |message| report(message)),
-        &mut || {
-            if Path::new(DEFAULT_CELL_SPEC).is_file() {
-                step("Android is starting.");
-            } else {
-                step("Setting up Android first: enter your password when asked.");
-            }
-            report("Droidloom is not running; starting it for this install...");
-            Ok::<_, Box<dyn std::error::Error>>(StartLock::acquire(
-                &session_directory()?,
-                START_LOCK_TIMEOUT,
-                &mut || report("Another launch is already starting Droidloom; waiting for it..."),
-            )?)
-        },
-        &mut || {
-            report(session_lifecycle("start", json, None, false)?);
-            Ok(())
-        },
-    )?;
-    let before = if before.ok { before.applications } else { None };
-    step("Installing the app.");
-    let response = droidloom_supervisor::control::install_apk_with_progress(
-        socket,
-        apk,
-        user,
-        &mut |message| report(message),
-    )?;
-    if !response.ok {
-        return Err(response.message.into());
-    }
-    let after = request(socket, &list)
+/// Says before Android starts that the disk with its data is almost full.
+fn warn_low_storage() {
+    let spec = fs::read(DEFAULT_CELL_SPEC)
         .ok()
-        .filter(|answer| answer.ok)
-        .and_then(|answer| answer.applications);
-    let installed = match (before, after) {
-        (Some(before), Some(after)) => Installed::between(&before, &after),
-        _ => Installed::Unlisted,
-    };
-    Ok((response, installed))
+        .and_then(|spec| serde_json::from_slice::<droidloom_supervisor::CellSpec>(&spec).ok());
+    if let Some(shortage) =
+        spec.and_then(|spec| droidloom_supervisor::host_storage::shortage(&spec.data_dir))
+    {
+        eprintln!("Warning: {shortage}.");
+    }
 }
 
-/// The session's private Droidloom runtime directory, made if missing.
-fn session_directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let runtime =
-        PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is missing")?);
-    if !runtime.is_absolute() {
-        return Err("XDG_RUNTIME_DIR must be absolute".into());
+/// Sends a request. With `start`, a stopped Droidloom starts first, as
+/// `droidloomctl start` does it, and the request goes out again.
+fn with_android(
+    start: bool,
+    json: bool,
+    send: &mut dyn FnMut() -> Result<ControlResponse, ControlError>,
+) -> Result<ControlResponse, Box<dyn std::error::Error>> {
+    let answer = send();
+    if !start || !found_stopped(&answer) {
+        return Ok(answer?);
     }
-    let directory = runtime.join("droidloom");
-    match fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let metadata = fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || metadata.uid() != fs::metadata(&runtime)?.uid() {
-        return Err("Droidloom runtime directory must be a session-owned directory".into());
-    }
-    // Older clients created this directory with the default 0755 mode.
-    // Keep the presenter's private-socket directory invariant on every start.
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-    Ok(directory)
+    // Requests at the same time join one systemd start job.
+    session_lifecycle("start", json, None, false)?;
+    Ok(send()?)
 }
 
-/// Starts, stops or restarts the session's Droidloom and returns what to
-/// tell the person about it.
+/// The notification of an APK opened on the desktop.
+struct InstallNotice {
+    id: u32,
+    file: String,
+}
+
+impl InstallNotice {
+    fn new(apk: &std::path::Path) -> Self {
+        let file = apk.file_name().unwrap_or(apk.as_os_str());
+        let file = file.to_string_lossy().into_owned();
+        let body = "Android starts first if it is not running.";
+        let id = notify(0, &format!("Installing {file}"), body, 0).unwrap_or(0);
+        Self { id, file }
+    }
+
+    fn finish(self, answer: &Result<ControlResponse, Box<dyn std::error::Error>>) {
+        let failure = match answer {
+            Ok(response) if response.ok => None,
+            Ok(response) => Some(response.message.clone()),
+            Err(error) => Some(error.to_string()),
+        };
+        let (summary, body, timeout) = match &failure {
+            None => (format!("Installed {}", self.file), "", 10_000),
+            Some(reason) => (
+                format!("Could not install {}", self.file),
+                reason.lines().next().unwrap_or_default(),
+                0,
+            ),
+        };
+        let _ = notify(self.id, &summary, body, timeout);
+    }
+}
+
+/// Starts, stops or restarts the session's Droidloom; what to tell the user.
 fn session_lifecycle(
     operation: &str,
     json: bool,
@@ -801,9 +650,35 @@ fn session_lifecycle(
             return Err("could not reload the installed Droidloom user service".into());
         }
     }
-    let mut operation = operation;
     if operation != "stop" {
-        let directory = session_directory()?;
+        warn_low_storage();
+    }
+    let mut operation = operation;
+    if operation != "stop"
+        && env::var_os("WAYLAND_DISPLAY").is_none()
+        && env::var_os("XDG_SESSION_TYPE").is_some_and(|session| session == "x11")
+    {
+        return Err("this desktop session uses X11, and Android's windows need Wayland; log out and choose a Wayland session at the login screen".into());
+    }
+    if operation != "stop" {
+        let runtime =
+            PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is missing")?);
+        if !runtime.is_absolute() {
+            return Err("XDG_RUNTIME_DIR must be absolute".into());
+        }
+        let directory = runtime.join("droidloom");
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir() || metadata.uid() != fs::metadata(&runtime)?.uid() {
+            return Err("Droidloom runtime directory must be a session-owned directory".into());
+        }
+        // Older clients created this directory with the default 0755 mode.
+        // Keep the presenter's private-socket directory invariant on every start.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         let path = directory.join("session.env");
         let previous = match fs::read_to_string(&path) {
             Ok(value) => value
@@ -922,54 +797,6 @@ mod tests {
             Some(PathBuf::from("/h/.config/droidloom/density-v1.json"))
         );
         assert_eq!(density_file(None, Some("relative".into())), None);
-    }
-
-    fn entry(name: &str, component: &str, icon_key: &str) -> AndroidApplication {
-        AndroidApplication {
-            name: name.into(),
-            package: component.split('/').next().unwrap().into(),
-            component: component.into(),
-            icon_key: icon_key.into(),
-        }
-    }
-
-    #[test]
-    fn an_install_is_named_by_the_launcher_entry_it_changed() {
-        let files = entry("Files", "com.android.files/.Files", "1:100:7:ab");
-        let shop = entry("Shop", "org.shop/.Main", "3:200:9:ab");
-        let before = vec![files.clone(), shop.clone()];
-
-        // A new package: its entry is new.
-        let game = entry("Game", "org.game/.Play", "1:300:5:ab");
-        let after = vec![files.clone(), game, shop.clone()];
-        assert_eq!(
-            Installed::between(&before, &after),
-            Installed::New("Game".into())
-        );
-
-        // An update, even of the same version: the last update time in the
-        // icon key moves.
-        let updated = entry("Shop", "org.shop/.Main", "3:250:9:ab");
-        let after = vec![files.clone(), updated];
-        assert_eq!(
-            Installed::between(&before, &after),
-            Installed::Updated("Shop".into())
-        );
-
-        // An update that adds an entry to a package that was there.
-        let extra = entry("Shop deals", "org.shop/.Deals", "4:260:9:ab");
-        let after = vec![files.clone(), extra, shop.clone()];
-        assert_eq!(
-            Installed::between(&before, &after),
-            Installed::Updated("Shop deals".into())
-        );
-
-        // Nothing in the list changed: an app without a launcher entry.
-        assert_eq!(Installed::between(&before, &before), Installed::Unlisted);
-        assert_eq!(
-            Installed::Unlisted.summary("tool.apk").0,
-            "Installed tool.apk"
-        );
     }
 
     #[test]

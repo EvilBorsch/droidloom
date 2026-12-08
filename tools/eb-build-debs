@@ -130,10 +130,7 @@ $(diff <(echo "$theirs") <(echo "$ours") || :)"
 	while read -r path; do
 		install -m "$(stat -c %a "$st/$path")" "$HOST/root/$path" "$st/$path"
 	done <<< "$ours"
-	# What the rebuild is for: Ubuntu's runuser is /usr/sbin/runuser, and
 	# util-linux 2.41 rejects unshare --forward-signals.
-	grep -aqF /usr/sbin/runuser "$st/usr/lib/droidloom/droidloom-package-helper" \
-		|| die "the package helper does not look for /usr/sbin/runuser"
 	while read -r path; do
 		! grep -aqF -- --forward-signals "$st/$path" || die "$path passes unshare --forward-signals"
 	done <<< "$ours"

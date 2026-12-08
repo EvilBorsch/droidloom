@@ -14,9 +14,11 @@ import android.app.WaitResult;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -25,6 +27,7 @@ import android.os.Process;
 import android.os.SystemProperties;
 import android.os.SystemClock;
 import android.util.Slog;
+import android.view.SurfaceControl;
 import android.view.WindowInsets;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -48,13 +51,17 @@ final class DroidloomTaskBackend {
     // A new system_server in the same boot must not reuse earlier incarnations.
     private long mNextIncarnation = SystemClock.elapsedRealtimeNanos();
     private Task mHostFocused;
-    // The density the host expects to give the next window; 0 is the display's own.
+    // The density the host last gave a window, which the next one most
+    // likely gets too; 0 is the display's own.
     private int mNewTaskDensity;
     // Tasks with a shown FLAG_KEEP_SCREEN_ON window, as of the last surface placement.
     private final IdentityHashMap<Task, Boolean> mKeepScreenOn = new IdentityHashMap<>();
     private final IdentityHashMap<Task, Boolean> mPlacedKeepScreenOn = new IdentityHashMap<>();
     // Pixels of each task the host's on-screen keyboard covers, under mService.mGlobalLock.
     private final IdentityHashMap<Task, Integer> mKeyboardInsets = new IdentityHashMap<>();
+    // Clockwise quarter turns of each task's host output, as its fixed transform
+    // hint, under mService.mGlobalLock.
+    private final IdentityHashMap<Task, Integer> mTransformHints = new IdentityHashMap<>();
     // The bounds the host's window gave each task, under mService.mGlobalLock.
     private final IdentityHashMap<Task, Rect> mHostBounds = new IdentityHashMap<>();
     // Accessed only on mWorker. Background tasks retain their existing host window.
@@ -132,7 +139,7 @@ final class DroidloomTaskBackend {
                     new ConfigurationContainerListener() {
                         @Override
                         public void onMergedOverrideConfigurationChanged(Configuration merged) {
-                            // Called while the display's configuration changes.
+                            // Вызывается во время смены конфигурации дисплея.
                             mWorker.removeCallbacks(mFitHostWindows);
                             mWorker.post(mFitHostWindows);
                         }
@@ -228,6 +235,7 @@ final class DroidloomTaskBackend {
             mIncarnations.keySet().retainAll(live.keySet());
             mCreatedOver.keySet().retainAll(live.keySet());
             mKeyboardInsets.keySet().retainAll(live.keySet());
+            mTransformHints.keySet().retainAll(live.keySet());
             mHostBounds.keySet().retainAll(live.keySet());
         }
         return tasks;
@@ -311,10 +319,10 @@ final class DroidloomTaskBackend {
     private void applyCommand(long[] command) {
         if (command.length != 7) return;
         if (command[4] == 7) {
-            // For the tasks to come: it names none.
+            // For the display: it names no task.
             if (command[1] != 0 || command[2] != 0 || command[3] != 0
                     || (command[5] != 0 && (command[5] < 72 || command[5] > 1280))) return;
-            synchronized (mService.mGlobalLock) { mNewTaskDensity = (int) command[5]; }
+            setDisplayDensity((int) command[5]);
             return;
         }
         if (command[1] <= 0 || command[1] > Integer.MAX_VALUE
@@ -337,8 +345,9 @@ final class DroidloomTaskBackend {
                 case 2:
                     if (command[5] <= 0 || command[5] > 16384
                             || command[6] <= 0 || command[6] > 16384) return;
-                    mHostBounds.put(task, new Rect(0, 0, (int) command[5], (int) command[6]));
-                    if (!fitHostWindow(task)) return;
+                    final Rect bounds = new Rect(0, 0, (int) command[5], (int) command[6]);
+                    final Rect asked = mHostBounds.put(task, bounds);
+                    if (!fitHostWindow(task, asked == null || asked.equals(bounds))) return;
                     break;
                 case 3:
                     mService.removeTask(task, "droidloom-host-close");
@@ -364,6 +373,10 @@ final class DroidloomTaskBackend {
                     if (command[5] < 0 || command[5] > 16384) return;
                     setHostKeyboardInset(task, (int) command[5]);
                     break;
+                case 9:
+                    if (command[5] < 0 || command[5] > 3) return;
+                    setHostTransformHint(task, (int) command[5]);
+                    break;
                 default:
                     throw new IllegalArgumentException("Unknown host window command");
             }
@@ -372,30 +385,28 @@ final class DroidloomTaskBackend {
     }
 
     /**
-     * Lays the task out as the host shows its window. A window that covers the
-     * whole display, as each window of Denial's full-screen layout does, is a
-     * fullscreen task, as a maximized Android window is on ChromeOS: the app is
-     * not in multi-window mode, so an app such as Telegram shows its tablet
-     * layout. A window beside another or floating on the desktop is a freeform
-     * task of the window's size. Neither change restarts the app; a new size
-     * relaunches only activities that do not handle it. Under mService.mGlobalLock.
-     *
-     * @return whether the task changed
+     * Подгоняет задачу под окно хоста. Окно, покрывающее весь дисплей, становится
+     * полноэкранной задачей (выход из multi-window, чтобы планшетные приложения
+     * вроде Telegram показывали двухпанельную вёрстку); окно рядом с другим или
+     * плавающее остаётся в freeform со своим размером. Под mService.mGlobalLock.
      */
-    private boolean fitHostWindow(Task task) {
+    private boolean fitHostWindow(Task task, boolean sameAsked) {
         final Rect bounds = mHostBounds.get(task);
         final boolean covers = bounds.equals(task.getDisplayContent().getBounds());
         final int mode = covers ? WINDOWING_MODE_FULLSCREEN : WINDOWING_MODE_FREEFORM;
-        if (task.getWindowingMode() == mode && (covers || task.getBounds().equals(bounds))) {
+        // Изменение размера ждёт текущих переходов: задача с теми же границами
+        // может ещё перейти к ранее запрошенному размеру, если он отличался.
+        if (sameAsked && task.getWindowingMode() == mode
+                && (covers || task.getBounds().equals(bounds))) {
             return false;
         }
         task.setResizeMode(ActivityInfo.RESIZE_MODE_RESIZEABLE);
-        // A fullscreen task fills the display whatever its requested bounds.
+        // Полноэкранная задача заполняет дисплей независимо от запрошенных границ.
         final Runnable change = () -> {
             task.setWindowingMode(mode);
             if (!covers) task.resize(bounds, 0 /* RESIZE_MODE_SYSTEM */, false /* preserveWindow */);
         };
-        // One change for the mode and the size, collected as ATMS.resizeTask collects a resize.
+        // Один переход для режима и размера, как в ATMS.resizeTask.
         final TransitionController transitions = mService.getTransitionController();
         if (!transitions.isShellTransitionsEnabled()) {
             change.run();
@@ -419,18 +430,16 @@ final class DroidloomTaskBackend {
     }
 
     /**
-     * Display 0 takes the size of the host's output, as when the tablet turns.
-     * A fullscreen task follows the display by itself until the host gives its
-     * window another size: the size the host gave before belongs to the old
-     * display. A freeform task the host already gave the new display's size
-     * becomes fullscreen.
+     * При смене размера дисплея 0 (например, повороте) полноэкранная задача
+     * следует за ним сама, а freeform-задача, которой хост уже дал новый размер
+     * дисплея, переходит в полноэкранный режим.
      */
     private void fitHostWindows() {
         boolean changed = false;
         synchronized (mService.mGlobalLock) {
             for (Task task : mHostBounds.keySet()) {
                 if (task.isAttached() && task.getWindowingMode() != WINDOWING_MODE_FULLSCREEN) {
-                    changed |= fitHostWindow(task);
+                    changed |= fitHostWindow(task, true);
                 }
             }
         }
@@ -456,15 +465,33 @@ final class DroidloomTaskBackend {
     }
 
     /**
+     * The display's density is that of the host's largest output. Processes
+     * without an activity, such as browser renderers and services, and the
+     * application context lay out at it rather than at a window's, so it
+     * must match the windows' or web pages render too small. 0 is Android's
+     * own. Tasks keep their own density: theirs is always an override.
+     */
+    private void setDisplayDensity(int dpi) {
+        final WindowManagerService wm = mService.mWindowManager;
+        if (dpi == 0) {
+            if (wm.getBaseDisplayDensity(0) != wm.getInitialDisplayDensity(0)) {
+                wm.clearForcedDisplayDensityForUser(0, 0);
+            }
+        } else if (wm.getBaseDisplayDensity(0) != dpi) {
+            wm.setForcedDisplayDensityForUser(0, dpi, 0);
+        }
+    }
+
+    /**
      * Lays the task out at the density of the host output its window is on,
-     * so it keeps its size in that output's units on every screen. 0, or the
-     * display's own density, drops the override. Activities that do not
-     * handle density changes relaunch, as for any configuration change.
+     * so it keeps its size in that output's units on every screen. 0 drops
+     * the override. An override equal to the display's density stays, so the
+     * task keeps it when the display's changes. Activities that do not handle
+     * density changes relaunch, as for any configuration change.
      */
     private void setHostDensity(Task task, int dpi) {
-        final int inherited = task.getParent().getConfiguration().densityDpi;
-        final int wanted = dpi == 0 || dpi == inherited
-                ? Configuration.DENSITY_DPI_UNDEFINED : dpi;
+        if (dpi != 0) mNewTaskDensity = dpi;
+        final int wanted = dpi == 0 ? Configuration.DENSITY_DPI_UNDEFINED : dpi;
         final Configuration requested = task.getRequestedOverrideConfiguration();
         if (requested.densityDpi == wanted) return;
         final Configuration changed = new Configuration(requested);
@@ -475,6 +502,31 @@ final class DroidloomTaskBackend {
             if (r.isVisibleRequested()) r.ensureActivityConfiguration(true /* ignoreVisibility */);
         });
         mService.mWindowManager.mWindowPlacerLocked.requestTraversal();
+    }
+
+    /**
+     * The host output turns the task's window by {@code quarterTurns} clockwise
+     * quarter turns on its panel. Android's display here is the window itself
+     * and never turns, so its transform hint is always 0 and apps draw upright
+     * buffers the host must turn. A fixed hint on the task's surface, as
+     * WindowManager sets for fixed-rotation apps, has apps that follow the
+     * hint (Vulkan's pre-transform) draw them already turned: the host can
+     * then show them on a display plane, as stock Android does. 0 leaves the
+     * display's hint.
+     */
+    private void setHostTransformHint(Task task, int quarterTurns) {
+        final Integer previous = mTransformHints.get(task);
+        if (previous != null ? previous == quarterTurns : quarterTurns == 0) return;
+        final SurfaceControl surface = task.getSurfaceControl();
+        if (surface == null) return;
+        if (quarterTurns == 0) {
+            mTransformHints.remove(task);
+            task.getPendingTransaction().unsetFixedTransformHint(surface);
+        } else {
+            mTransformHints.put(task, quarterTurns);
+            task.getPendingTransaction().setFixedTransformHint(surface, quarterTurns);
+        }
+        task.scheduleAnimation();
     }
 
     /**
@@ -506,12 +558,10 @@ final class DroidloomTaskBackend {
      * activities pause and stop, and stay stopped even if Android reorders tasks.
      * Restoring makes the task visible again; host focus brings it to the front.
      *
-     * Android moves a visible task it hides to the back, behind home, so that
-     * home occludes it: the task that had the front when Denial's Recents
-     * suspended every window. Restored without host focus, as the second
-     * window of a Split View pair is, it would stay stopped behind home. It
-     * goes back just above home, below every other task, so it covers none of
-     * the windows the host shows.
+     * При скрытии видимой задачи Android опускает её назад, за home, чтобы home
+     * перекрыл её. Если окно возвращают без фокуса хоста (например, второе окно
+     * Split View), задача оставалась бы остановленной за home; поэтому при показе
+     * поднимаем её сразу над home, ниже всех остальных задач.
      */
     private void setHostHidden(Task task, boolean hidden) {
         final int flag = TaskFragment.FLAG_FORCE_HIDDEN_FOR_TASK_ORG;
@@ -532,7 +582,7 @@ final class DroidloomTaskBackend {
         final TaskDisplayArea area = root.getDisplayArea();
         final int home = area.mChildren.indexOf(area.getRootHomeTask());
         if (!hidden && area.mChildren.indexOf(root) < home) {
-            // Removed first, the root task lands right above home.
+            // Сначала извлекается из списка, поэтому попадает на позицию сразу над home.
             area.positionChildAt(home, root, false /* includingParents */);
         }
         if (transition != null) {
@@ -577,6 +627,85 @@ final class DroidloomTaskBackend {
         return new ComponentName(info.packageName, info.name);
     }
 
+    /**
+     * The task affinity Android reuses a task by for `component`, or null: the
+     * activity's, prefixed with its uid as ActivityRecord stores it.
+     */
+    private String taskAffinity(ComponentName component, int user) {
+        if (component == null) return null;
+        final long identity = Binder.clearCallingIdentity();
+        try {
+            final ActivityInfo info = mService.mContext.getPackageManager()
+                    .getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0));
+            return ActivityRecord.computeTaskAffinity(info.taskAffinity, info.applicationInfo.uid);
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /**
+     * A launch that brings back a task the host hid (a minimized window, the app
+     * behind on a phone) waits until its activity is visible, and a host-hidden
+     * task never is: the host shows it only once the launch publishes it. Show
+     * the tasks the launch can bring to the front first, as host focus would.
+     * Under mService.mGlobalLock.
+     */
+    private void showHostHiddenTasks(ComponentName component, String affinity, int user) {
+        if (component == null) return;
+        final int flag = TaskFragment.FLAG_FORCE_HIDDEN_FOR_TASK_ORG;
+        final List<Task> hidden = new ArrayList<>();
+        mService.mRootWindowContainer.forAllLeafTasks(task -> {
+            if ((task.mForceHiddenFlags & flag) == 0 || task.mUserId != user
+                    || task.getDisplayId() != 0 || task.realActivity == null) return;
+            if (component.equals(task.realActivity)
+                    || (affinity != null && affinity.equals(task.rootAffinity))) {
+                hidden.add(task);
+            }
+        }, true /* traverseTopToBottom */);
+        for (Task task : hidden) setHostHidden(task, false);
+    }
+
+    /**
+     * Opens a link in `owner`, as a browser does. The activity may only pass the
+     * link on and finish, as a sign-in's does, so nothing waits for a window:
+     * the task observer publishes whatever the app shows.
+     */
+    void open(String owner, Uri link, int user) {
+        Intent intent = new Intent(Intent.ACTION_VIEW, link)
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).setPackage(owner);
+        final int uid = Binder.getCallingUid();
+        final int pid = Binder.getCallingPid();
+        if (uid != Process.ROOT_UID && uid != Process.SYSTEM_UID) {
+            throw new SecurityException("Droidloom links require root or system");
+        }
+        final List<ResolveInfo> activities = mService.mContext.getPackageManager()
+                .queryIntentActivitiesAsUser(intent, PackageManager.MATCH_DEFAULT_ONLY, user);
+        // The system may start an app's private activities; a web page may not.
+        activities.removeIf(activity -> !activity.activityInfo.exported
+                || activity.activityInfo.permission != null);
+        if (activities.isEmpty()) {
+            throw new IllegalArgumentException(owner + " does not open such links");
+        }
+        ActivityInfo info = activities.get(0).activityInfo;
+        intent.setComponent(new ComponentName(info.packageName, info.name));
+        ActivityOptions options = ActivityOptions.makeBasic();
+        options.setLaunchDisplayId(0);
+        options.setLaunchWindowingMode(android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM);
+        final String affinity = taskAffinity(intent.getComponent(), user);
+        synchronized (mService.mGlobalLock) {
+            showHostHiddenTasks(intent.getComponent(), affinity, user);
+        }
+        int status = mService.getActivityStartController().obtainStarter(intent, "Droidloom link")
+                .setCallingPid(pid).setCallingUid(uid)
+                .setActivityOptions(options.toBundle(), pid, uid).setUserId(user).execute();
+        if (!ActivityManager.isStartResultSuccessful(status)) {
+            throw new IllegalStateException("Link start failed: " + status);
+        }
+    }
+
     /** Starts `intent` as a new freeform task of `owner` and publishes its window. */
     String launch(Intent intent, String owner, int user, Rect bounds) throws Exception {
         int uid = Binder.getCallingUid();
@@ -591,7 +720,11 @@ final class DroidloomTaskBackend {
         if (bounds != null) options.setLaunchBounds(bounds);
         WaitResult result = new WaitResult();
         ActivityRecord[] initial = new ActivityRecord[1];
-        synchronized (mService.mGlobalLock) { mLaunches.put(result, null); }
+        final String affinity = taskAffinity(intent.getComponent(), user);
+        synchronized (mService.mGlobalLock) {
+            showHostHiddenTasks(intent.getComponent(), affinity, user);
+            mLaunches.put(result, null);
+        }
         final Snapshot task;
         try {
             int status = mService.getActivityStartController().obtainStarter(intent, "Droidloom launch")

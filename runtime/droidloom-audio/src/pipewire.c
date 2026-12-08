@@ -17,6 +17,7 @@ struct dl_pw {
     struct pw_buffer *capture_buffer;
     uint32_t capture_offset, capture_left;
     struct pw_buffer *playback_buffer;
+    struct pw_buffer *unused_buffer; // returned, on PipeWire before 1.4
     uint32_t playback_filled, playback_target;
     bool playback_borrowed, playback_invalidated, renegotiating;
     uint32_t playback_slot;
@@ -98,6 +99,7 @@ static void remove_buffer(void *opaque, struct pw_buffer *buffer) {
     struct dl_pw *p = opaque;
     unsigned slot = (uintptr_t)buffer->user_data - 1;
     if (slot < POOL && p->buffers[slot] == buffer) p->buffers[slot] = NULL;
+    if (p->unused_buffer == buffer) p->unused_buffer = NULL;
     pw_log_debug("Droidloom shared pool slot %u removed in state %s", slot, pw_stream_state_as_string(p->state));
     if (p->direction == 1) {
         // PipeWire recreates wrapper buffers when session policy changes ports.
@@ -187,10 +189,14 @@ int dl_pw_open(uint32_t direction, uint32_t rate, uint32_t channels, uint32_t by
     info.position[0] = channels == 1 ? SPA_AUDIO_CHANNEL_MONO : SPA_AUDIO_CHANNEL_FL;
     if (channels == 2) info.position[1] = SPA_AUDIO_CHANNEL_FR;
     const struct spa_pod *params[] = { spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info) };
+    // Before PipeWire 1.6 the converter takes the buffers first and refuses them
+    // while they have no memory. It reads their address on every cycle, so there
+    // PipeWire allocates and add_buffer() puts the shared memory in its place.
+    enum pw_stream_flags allocate = pw_check_library_version(1, 6, 0) ? PW_STREAM_FLAG_ALLOC_BUFFERS : 0;
     // Refill when a buffer is recycled, before the queue empties. The bounded
     // producer otherwise sleeps until an underrun asks for more data.
     int result = pw_stream_connect(p->stream, direction == 1 ? PW_DIRECTION_OUTPUT : PW_DIRECTION_INPUT,
-        PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_ALLOC_BUFFERS |
+        PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT | allocate |
         PW_STREAM_FLAG_ASYNC | PW_STREAM_FLAG_EARLY_PROCESS | PW_STREAM_FLAG_INACTIVE, params, 1);
     if (result < 0) { dl_pw_destroy(p); return result; }
     result = pw_thread_loop_start(p->loop);
@@ -207,6 +213,24 @@ int dl_pw_open(uint32_t direction, uint32_t rate, uint32_t channels, uint32_t by
     if (result) { dl_pw_destroy(p); return -result; }
     *output = p;
     return 0;
+}
+
+// PipeWire 1.0 to 1.2 (Ubuntu 24.04) cannot take a dequeued buffer back.
+#pragma weak pw_stream_return_buffer
+
+// Give back a buffer nobody will hear or read.
+static int return_buffer(struct dl_pw *p, struct pw_buffer *b) {
+    if (pw_stream_return_buffer) return pw_stream_return_buffer(p->stream, b);
+    if (p->direction == 2) return pw_stream_queue_buffer(p->stream, b);
+    p->unused_buffer = b;
+    return 0;
+}
+
+static struct pw_buffer *next_buffer(struct dl_pw *p) {
+    struct pw_buffer *b = p->unused_buffer;
+    if (!b) return pw_stream_dequeue_buffer(p->stream);
+    p->unused_buffer = NULL;
+    return b;
 }
 
 int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region) {
@@ -229,7 +253,7 @@ int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region)
                 room = time.queued + time.buffered <= period;
             }
         }
-        if (room && (b = pw_stream_dequeue_buffer(p->stream)) != NULL) break;
+        if (room && (b = next_buffer(p)) != NULL) break;
         if (pw_thread_loop_timed_wait_full(p->loop, &deadline) < 0) { result = ETIMEDOUT; break; }
     }
     if (p->error) result = p->error;
@@ -288,7 +312,7 @@ int dl_pw_acquire(struct dl_pw *p, uint32_t requested, struct dl_region *region)
             }
         }
         if (result) {
-            pw_stream_return_buffer(p->stream, b);
+            return_buffer(p, b);
             p->capture_buffer = NULL;
             p->playback_buffer = NULL;
             p->playback_filled = p->playback_target = 0;
@@ -311,7 +335,7 @@ static int queue_playback(struct dl_pw *p) {
         chunk->size = p->playback_filled * chunk->stride;
         b->size = p->playback_filled;
         result = pw_stream_queue_buffer(p->stream, b);
-    } else result = pw_stream_return_buffer(p->stream, b);
+    } else result = return_buffer(p, b);
     // Returning a buffer can report a positive queue count on success.
     if (result >= 0) {
         p->playback_buffer = NULL;
@@ -397,7 +421,7 @@ int dl_pw_control(struct dl_pw *p, uint64_t command) {
             if (dropped > remaining) dropped = remaining;
         }
         if (!result && p->playback_buffer) {
-            result = pw_stream_return_buffer(p->stream, p->playback_buffer);
+            result = return_buffer(p, p->playback_buffer);
             if (result >= 0) {
                 p->playback_buffer = NULL;
                 p->playback_filled = p->playback_target = 0;

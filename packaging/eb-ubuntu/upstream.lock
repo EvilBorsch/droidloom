@@ -1,15 +1,15 @@
 # Droidloom upstream pinned for the erhai distribution (read by tools/eb-build-debs and tools/eb-build-runtime).
-# Release "packages" of github.com/denialwm/droidloom, pkgrel 52, published 2026-11-27.
+# Release "packages" of github.com/denialwm/droidloom, pkgrel 63.
 # The SHA-256 values are the digests GitHub reports for the release assets.
 DROIDLOOM_PKGVER=0.1.0
-DROIDLOOM_PKGREL=52
-# Source commit "Package release 52" (the release's droidloom-source-0.1.0-52.tar.gz).
-DROIDLOOM_COMMIT=e6f18c47cb4fc8fbd160a128cd55f1c47ba048da
+DROIDLOOM_PKGREL=63
+# Source commit "Package release 63" (the release's droidloom-source-0.1.0-63.tar.gz).
+DROIDLOOM_COMMIT=708779dbbbc729502261c829978820ca839e6c52
 DROIDLOOM_URL=https://github.com/denialwm/droidloom/releases/download/packages
 # The image names the base it needs (.PKGINFO: depend = droidloom-base=0.1.0-49).
 DROIDLOOM_BASE_PKGVER=0.1.0
 DROIDLOOM_BASE_PKGREL=49
-SHA256_RUNTIME=9a30e14e33edd3811db6e9c1f2288e52d40b7237714f25970357722044d2e9b7
-SHA256_IMAGE=b5c14b92f0c5c42a7206e31210b409d5defc3dba98eeea4a46607b2fe77217a4
+SHA256_RUNTIME=7b44f508d09e0891470708a33038091bb64ada2c9ec8f53beab9289ac45abdf1
+SHA256_IMAGE=36eb5a01d66ac53787686858f20f1ce5524cd2588070a3648eebd386fba32edd
 SHA256_BASE=40712a6eb1bcc451c8c4bdd2ca5b2951f845d041c4746a4bb2a07b3259b49473
-SHA256_SOURCE=15caf5f8ff59e162d378158a65804627f4692bf9d86aee96f9f74552ff8b64d3
+SHA256_SOURCE=f31ef2e05797abbd4bb4b2e0ba1dfadd006238048971392da6e201e95e697978

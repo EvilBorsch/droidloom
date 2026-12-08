@@ -143,6 +143,7 @@ impl Dispatch<OutputTimeline, ()> for Client {
                     0,
                 );
             }
+            output_timeline::Event::RefreshRates { .. } => {}
         }
     }
 }
@@ -296,8 +297,12 @@ fn scene_and_composed_feedback_share_idempotent_teardown_accounting() {
     let mut scenes = vec![SceneFeedback {
         proxy: fixture.feedback[0].clone(),
         scene: 77,
+        lane_frames: Vec::new(),
         configure_serial: 8,
         grant: Some(scene),
+        latch_ns: 100,
+        target_ns: 110,
+        reserved_ns: 1,
     }];
     let mut frames = vec![FrameFeedback {
         proxy: fixture.feedback[1].clone(),
@@ -356,6 +361,8 @@ fn a_disarmed_timeline_shows_frames_at_once_and_drops_its_offer() {
     fixture.timeline.schedule.offer(grant(1, 3, 300), 200);
     let target = fixture.timeline.reserve(250).unwrap().target.unwrap();
     assert_eq!(target.latch_ns, 300);
+    assert_eq!(target.presentation_ns, 310);
+    assert_eq!(target.reserved_ns, 250);
     assert_eq!(
         fixture.requests(),
         vec![(output, 0, vec![0]), (output, 0, vec![1])]

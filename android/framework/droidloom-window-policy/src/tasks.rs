@@ -224,8 +224,8 @@ impl Backend {
             return None;
         }
         command.validate().ok()?;
-        if let TaskAction::NewTaskDensity { dpi } = command.action {
-            // For the tasks to come: nothing registered to check it against.
+        if let TaskAction::DisplayDensity { dpi } = command.action {
+            // For the display: no task registered to check it against.
             return Some(CommandBinding {
                 serial,
                 task: 0,
@@ -253,7 +253,8 @@ impl Backend {
             TaskAction::Show => (5, 0, 0),
             TaskAction::Density { dpi } => (6, u64::from(dpi), 0),
             TaskAction::KeyboardInset { height } => (8, u64::from(height), 0),
-            TaskAction::NewTaskDensity { .. } => unreachable!("resolved above"),
+            TaskAction::TransformHint { quarter_turns } => (9, u64::from(quarter_turns), 0),
+            TaskAction::DisplayDensity { .. } => unreachable!("resolved above"),
         };
         Some(CommandBinding {
             serial,
@@ -618,7 +619,7 @@ mod tests {
             task: 0,
             incarnation: 0,
             android_display: 0,
-            action: TaskAction::NewTaskDensity { dpi: 460 },
+            action: TaskAction::DisplayDensity { dpi: 460 },
         };
         let resolved = backend.resolve_command(2, new_tasks).unwrap();
         assert_eq!((resolved.task, resolved.kind, resolved.width), (0, 7, 460));

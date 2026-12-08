@@ -1,0 +1,100 @@
+Subject: [PATCH] Droidloom: report dequeues that wait a second
+
+A producer whose dequeue waits more than a second for a release logs,
+once per wait, who holds its buffers: the compositor, the frame lane or
+the queue itself. A lane release for a frame the lane does not hold, and
+a compositor release of a frame only the lane holds, are logged too.
+
+diff --git a/libs/gui/BLASTBufferQueue.cpp b/libs/gui/BLASTBufferQueue.cpp
+index ed8fbee..49cb509 100644
+--- a/libs/gui/BLASTBufferQueue.cpp
++++ b/libs/gui/BLASTBufferQueue.cpp
+@@ -1606,8 +1606,23 @@ public:
+         ReleaseCallbackId id;
+         sp<Fence> fence;
+         uint32_t maxAcquiredBufferCount;
+-        status_t status =
+-                mBufferReleaseReader->readBlocking(id, fence, maxAcquiredBufferCount, timeout);
++        // A wait past a second is reported once, with who holds the buffers.
++        constexpr nsecs_t kStallNs = 1'000'000'000;
++        nsecs_t remaining = timeout;
++        bool reported = false;
++        status_t status;
++        for (;;) {
++            const nsecs_t slice = remaining < 0 ? kStallNs : std::min(remaining, kStallNs);
++            status = mBufferReleaseReader->readBlocking(id, fence, maxAcquiredBufferCount, slice);
++            if (status != TIMED_OUT || (remaining >= 0 && remaining <= slice)) break;
++            if (remaining >= 0) remaining -= slice;
++            if (!reported) {
++                reported = true;
++                if (sp<BLASTBufferQueue> bbq = mBLASTBufferQueue.promote()) {
++                    bbq->reportDequeueStall();
++                }
++            }
++        }
+         if (status == TIMED_OUT) {
+             return TIMED_OUT;
+         } else if (status != OK) {
+@@ -2100,11 +2115,49 @@ void BLASTBufferQueue::closeLaneLocked(bool catchUp, const char* why) {
+     mSetBufferBarrier = true;
+ }
+ 
++void BLASTBufferQueue::reportDequeueStall() {
++    std::lock_guard _lock{mMutex};
++    BBQLane& l = laneLocked();
++    std::string held;
++    for (const auto& [key, _] : mSubmitted) {
++        const auto hold = l.holds.find(key);
++        const bool pending = std::find_if(mPendingRelease.begin(), mPendingRelease.end(),
++                                          [&](const ReleasedBuffer& r) {
++                                              return r.callbackId == key;
++                                          }) != mPendingRelease.end();
++        held += " " + std::to_string(key.framenumber) + ":" +
++                (hold == l.holds.end()      ? "C"
++                         : hold->second.lane && hold->second.compositor ? "LC"
++                         : hold->second.lane ? "L"
++                                             : "c") +
++                (pending ? "p" : "");
++    }
++    ALOGW("[%s] Droidloom: dequeue waited 1 s: acquired %d of %d+2, available %d, "
++          "pending release %zu, callbacks %zu, synced %zu, lane %s%s sent %u, last composer "
++          "frame %" PRIu64 "; held:%s",
++          mName.c_str(), mNumAcquired, mMaxAcquiredBuffers, mNumFrameAvailable,
++          mPendingRelease.size(), mSurfaceControlsWithPendingCallback.size(),
++          mSyncedFrameNumbers.size(), l.fd.ok() ? "open" : "closed",
++          l.fd.ok() && !l.started ? " (not started)" : "", l.sent, l.composerFrame,
++          held.c_str());
++}
++
+ bool BLASTBufferQueue::laneReleaseLocked(const ReleaseCallbackId& id, sp<Fence>& fence,
+                                          bool fromLane, bool refused) {
+     BBQLane& l = laneLocked();
+     auto it = l.holds.find(id);
+-    if (it == l.holds.end()) return true;
++    if (it == l.holds.end()) {
++        if (fromLane) {
++            ALOGW("[%s] Droidloom frame lane: release of frame %" PRIu64 " not on the lane%s",
++                  mName.c_str(), id.framenumber,
++                  mSubmitted.contains(id) ? "" : ", not acquired either");
++        }
++        return true;
++    }
++    if (!fromLane && !it->second.compositor) {
++        ALOGW("[%s] Droidloom frame lane: compositor release of lane frame %" PRIu64,
++              mName.c_str(), id.framenumber);
++    }
+     if (refused && l.lastFrame == id) {
+         // The host never showed the newest lane frame: the lane is over, and
+         // the compositor shows that frame.
+diff --git a/libs/gui/include/gui/BLASTBufferQueue.h b/libs/gui/include/gui/BLASTBufferQueue.h
+index 5cba1b2..d2ed5e0 100644
+--- a/libs/gui/include/gui/BLASTBufferQueue.h
++++ b/libs/gui/include/gui/BLASTBufferQueue.h
+@@ -378,6 +378,7 @@ private:
+     bool laneReleaseLocked(const ReleaseCallbackId& id, sp<Fence>& fence, bool fromLane,
+                            bool refused) REQUIRES(mMutex);
+     void readLane(uint64_t token);
++    void reportDequeueStall();
+ 
+     std::shared_ptr<BufferReleaseReader> mBufferReleaseReader;
+ };

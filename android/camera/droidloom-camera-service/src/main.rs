@@ -226,6 +226,9 @@ fn dma_buf_sync(fd: BorrowedFd<'_>, flags: u64) {
 /// A gralloc buffer, sent once and named by its id after.
 struct Buffer {
     fds: Vec<OwnedFd>,
+    /// The image layout of a picture buffer. A JPEG buffer has none: it is
+    /// plain bytes, one row as wide as the photo may be long, which the
+    /// layout's picture bounds refuse.
     layout: Option<MinigbmMetadata>,
 }
 
@@ -240,21 +243,17 @@ impl Buffer {
         Ok(Self { fds, layout })
     }
 
-    /// Writes into the whole buffer through `write`, between dma-buf syncs.
-    fn write(&self, write: impl FnOnce(&mut [u8], &MinigbmMetadata) -> bool) -> bool {
-        let (Some(fd), Some(layout)) = (self.fds.first(), &self.layout) else {
-            return false;
-        };
-        let Ok(length) = descriptor_size(fd.as_fd()) else {
-            return false;
-        };
-        let Ok(mut mapping) = Mapping::new(fd.as_fd(), length, true) else {
-            return false;
-        };
+    /// Writes into the whole buffer through `write`, between dma-buf syncs;
+    /// what `write` returns, or why the buffer could not be reached.
+    fn write(&self, write: impl FnOnce(&mut [u8]) -> bool) -> Result<bool, String> {
+        let fd = self.fds.first().ok_or("the buffer has no descriptor")?;
+        let length = descriptor_size(fd.as_fd()).map_err(|error| format!("the buffer's size is unknown: {error}"))?;
+        let mut mapping = Mapping::new(fd.as_fd(), length, true)
+            .map_err(|error| format!("the buffer ({length} bytes) does not map: {error}"))?;
         dma_buf_sync(fd.as_fd(), DMA_BUF_SYNC_WRITE);
-        let written = write(mapping.bytes_mut(), layout);
+        let written = write(mapping.bytes_mut());
         dma_buf_sync(fd.as_fd(), DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
-        written
+        Ok(written)
     }
 }
 
@@ -606,6 +605,7 @@ impl Worker {
                 let degrees = Control::jpeg_orientation(&settings);
                 let orientation = exif::orientation(degrees);
                 if let Err(output) = self.shoot(frame_number, output, buffer_size, photo_size, orientation) {
+                    eprintln!("droidloom camera {}: braun was not asked for a photo", self.camera.id);
                     errors.push(output.stream);
                     returned.push(output.returned(false));
                 }
@@ -616,8 +616,11 @@ impl Worker {
                     let Some(bgra) = self.braun.as_ref().and_then(|braun| braun.preview(preview)) else {
                         return false;
                     };
+                    let Some(layout) = &buffer.layout else {
+                        return false;
+                    };
                     let source = Source { bgra, width: preview.width as usize, height: preview.height as usize };
-                    buffer.write(|memory, layout| {
+                    buffer.write(|memory| {
                         let planes: Vec<Plane> = layout
                             .buffer
                             .planes
@@ -634,7 +637,7 @@ impl Worker {
                         // Android's buffers are what the sensor sees; braun
                         // mirrors the front camera's preview.
                         frame::fill(&source, &mut target, mirrored).is_ok()
-                    })
+                    }) == Ok(true)
                 });
             if !filled {
                 errors.push(output.stream);
@@ -708,19 +711,32 @@ impl Worker {
             fail_photo(&*self.callback, &photo);
             return;
         }
-        let written = photo.output.ready()
-            && read_all(&photo.file)
-                .and_then(|jpeg| exif::with_orientation(&jpeg, photo.orientation))
-                .is_some_and(|jpeg| {
-                    photo.output.buffer.as_ref().is_some_and(|buffer| {
-                        buffer.write(|memory, _| write_blob(memory, &jpeg, photo.buffer_size))
-                    })
-                });
-        if !written {
+        if let Err(reason) = deliver(&photo) {
+            eprintln!("droidloom camera {}: photo not delivered: {reason}", self.camera.id);
             fail_photo(&*self.callback, &photo);
             return;
         }
         send_result(&*self.callback, buffers_result(photo.frame, vec![photo.output.returned(true)]));
+    }
+}
+
+/// Copies braun's JPEG for `photo` into its Android buffer.
+fn deliver(photo: &Photo) -> Result<(), String> {
+    if !photo.output.ready() {
+        return Err("the buffer's acquire fence did not signal".into());
+    }
+    let jpeg = read_all(&photo.file).ok_or("braun's file could not be read")?;
+    let jpeg = exif::with_orientation(&jpeg, photo.orientation)
+        .ok_or_else(|| format!("braun's file is no JPEG ({} bytes)", jpeg.len()))?;
+    let buffer = photo.output.buffer.as_ref().ok_or("the request carried no buffer")?;
+    let mut mapped = 0;
+    if buffer.write(|memory| {
+        mapped = memory.len();
+        write_blob(memory, &jpeg, photo.buffer_size)
+    })? {
+        Ok(())
+    } else {
+        Err(format!("a {}-byte JPEG does not fit the {}-byte buffer ({mapped} mapped)", jpeg.len(), photo.buffer_size))
     }
 }
 

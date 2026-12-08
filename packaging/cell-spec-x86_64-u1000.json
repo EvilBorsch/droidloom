@@ -54,6 +54,10 @@
       "target": "/system/bin/vold"
     },
     {
+      "source": "/usr/lib/droidloom/current/bin/installd",
+      "target": "/system/bin/installd"
+    },
+    {
       "source": "/usr/lib/droidloom/current/lib64/libbinder.so",
       "target": "/system/lib64/libbinder.so"
     },
@@ -148,6 +152,10 @@
     {
       "source": "/usr/lib/droidloom/current/lib64/libinputflinger.so",
       "target": "/system/lib64/libinputflinger.so"
+    },
+    {
+      "source": "/usr/lib/droidloom/current/lib64/libgui.so",
+      "target": "/system/lib64/libgui.so"
     },
     {
       "source": "/usr/lib/droidloom/current/egl/libEGL_mesa.so",

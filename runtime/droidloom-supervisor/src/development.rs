@@ -367,57 +367,14 @@ impl DevelopmentCell {
         Ok(status)
     }
 
-    /// Terminate the exact namespace owner, wait for its child-kill contract,
+    /// Terminate the exact namespace owner, wait for PID-namespace teardown,
     /// and release all host resources.
     ///
     /// # Errors
     ///
     /// Returns signal, wait, or teardown failures.
     pub fn stop(&mut self) -> Result<(), DevelopmentError> {
-        if self
-            .child
-            .try_wait()
-            .map_err(|source| io_error("poll Android namespace process before stopping", source))?
-            .is_none()
-        {
-            // Ask Android to power itself off, as its own power menu does:
-            // init stops its services, syncs, and its reboot call ends the
-            // PID namespace, so `unshare --fork` exits and the wait below
-            // sees a clean shutdown (about a third of a second on a tablet).
-            // SIGTERM does not do that: Android's init has CAP_SYS_BOOT here
-            // and so installs no SIGTERM handler, and the kernel drops a
-            // signal a namespace's init does not handle. Passing the owner's
-            // SIGTERM on with `unshare --forward-signals`, which also needs
-            // util-linux 2.42, only ran into the deadline below. Before
-            // Android's init runs there is nothing to ask: end the owner,
-            // whose --kill-child=TERM ends its child.
-            let asked = namespace_init(self.child.id()).is_some_and(request_android_power_off);
-            if !asked {
-                signal_process(self.child.id(), libc::SIGTERM)?;
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if self
-                    .child
-                    .try_wait()
-                    .map_err(|source| io_error("wait for Android shutdown", source))?
-                    .is_some()
-                {
-                    return self.cleanup();
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-
-            // `unshare --kill-child=TERM` binds Android PID 1 to this exact
-            // outer process. Killing that owner cannot select an unrelated
-            // process and still guarantees namespace teardown.
-            self.child
-                .kill()
-                .map_err(|source| io_error("kill unresponsive Android namespace owner", source))?;
-            self.child
-                .wait()
-                .map_err(|source| io_error("reap Android namespace owner", source))?;
-        }
+        stop_namespace_owner(&mut self.child)?;
         self.cleanup()
     }
 
@@ -473,6 +430,7 @@ pub fn start_development_cell(
     crate::user_folders::prepare(spec)
         .map_err(|source| io_error("prepare the user's folders for Android", source))?;
     validate_development_inputs(spec)?;
+    load_binder();
     crate::host_storage::open_metadata(&spec.data_dir)
         .map_err(|source| io_error("open Android metadata storage", source))?;
     prepare_host_directories(spec)?;
@@ -503,7 +461,7 @@ pub fn start_development_cell(
             OsStr::new("--ipc"),
             OsStr::new("--uts"),
             OsStr::new("--fork"),
-            OsStr::new("--kill-child=TERM"),
+            OsStr::new("--kill-child=KILL"),
             OsStr::new("--propagation=private"),
             entry_executable.as_os_str(),
             OsStr::new("development-enter"),
@@ -511,12 +469,15 @@ pub fn start_development_cell(
             spec_path.as_os_str(),
         ]);
     // If the lifecycle owner disappears even under SIGKILL or a crash,
-    // terminate `unshare`; its own --kill-child contract then terminates
-    // Android PID 1. Only deterministic network/path residue remains for the
-    // next daemon start to recover.
+    // terminate `unshare`; its --kill-child=KILL contract and Android PID 1's
+    // PR_SET_PDEATHSIG(SIGKILL) then tear down the entire PID namespace.
+    // SIGTERM cannot be used here because Linux drops uncaught signals on
+    // PID 1 of a PID namespace, and `unshare --fork` does not exit on SIGTERM
+    // while its child remains alive. Only deterministic network/path residue
+    // remains for the next daemon start to recover.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::getppid() != parent_pid {
@@ -572,39 +533,60 @@ pub fn recover_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError>
     cleanup_runtime_directory(spec)
 }
 
-/// The parent PID of a process, from `/proc/PID/stat`.
-fn parent_pid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may hold spaces and parentheses: the fields after it
-    // follow the last ") ", state first.
-    let (_, rest) = stat.rsplit_once(") ")?;
-    rest.split_ascii_whitespace().nth(1)?.parse().ok()
+fn direct_child_pids(parent_pid: u32) -> Vec<u32> {
+    fs::read_to_string(format!("/proc/{parent_pid}/task/{parent_pid}/children"))
+        .ok()
+        .map(|text| {
+            text.split_whitespace()
+                .filter_map(|token| token.parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// The namespace's PID 1: the one child `unshare --fork` started.
-fn namespace_init(owner: u32) -> Option<u32> {
-    fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .find(|&pid| parent_pid(pid) == Some(owner))
-}
+fn stop_namespace_owner(child: &mut Child) -> Result<(), DevelopmentError> {
+    if child
+        .try_wait()
+        .map_err(|source| io_error("poll Android namespace process before stopping", source))?
+        .is_some()
+    {
+        return Ok(());
+    }
 
-/// Asks Android's init, host PID `init`, to shut Android down and power off;
-/// false when the request could not be made.
-fn request_android_power_off(init: u32) -> bool {
-    droidloom_cpu_placement::command("/usr/bin/timeout")
-        .args(["--kill-after=1s", "5s", "/usr/bin/nsenter", "--target"])
-        .arg(init.to_string())
-        .args([
-            "--mount", "--uts", "--ipc", "--net", "--pid", "--cgroup", "--root", "--wd", "--",
-            "/system/bin/setprop", "sys.powerctl", "shutdown",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    // Android `/init` runs as PID 1 of a private PID namespace and installs no
+    // SIGTERM handler, so Linux drops SIGTERM on it (SIGNAL_UNKILLABLE). Kill
+    // the exact direct child of `unshare` (Android PID 1) with SIGKILL from
+    // the parent PID namespace so the kernel's zap_pid_ns_processes() tears
+    // down every task in the cell before `unshare` reaps it and exits.
+    let children = direct_child_pids(child.id());
+    if !children.is_empty() {
+        for pid in children {
+            signal_process(pid, libc::SIGKILL)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if child
+                .try_wait()
+                .map_err(|source| io_error("wait for Android shutdown", source))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Fallback when `unshare` has not forked yet, `/proc/.../children` is
+    // unavailable, or the outer wrapper did not exit in time: SIGKILL on
+    // `unshare` triggers `--kill-child=KILL` and Android PID 1's
+    // PR_SET_PDEATHSIG(SIGKILL).
+    child
+        .kill()
+        .map_err(|source| io_error("kill unresponsive Android namespace owner", source))?;
+    child
+        .wait()
+        .map_err(|source| io_error("reap Android namespace owner", source))?;
+    Ok(())
 }
 
 fn signal_process(pid: u32, signal: libc::c_int) -> Result<(), DevelopmentError> {
@@ -624,6 +606,8 @@ fn signal_process(pid: u32, signal: libc::c_int) -> Result<(), DevelopmentError>
     }
 }
 
+/// A user namespace that maps the folders' owner to Android's. The supervisor
+/// writes the maps itself: newuidmap allows only the ids /etc/subuid gives.
 fn start_idmap_namespace(
     spec: &CellSpec,
     shared: &[crate::SharedStorageDirectory],
@@ -633,99 +617,42 @@ fn start_idmap_namespace(
     let Some(first) = shared.first() else {
         return Ok(None);
     };
-    let uid_mapping = format!("{}:{android_uid}:1", spec.host_uid);
-    let gid_mapping = format!("{}:{ANDROID_MEDIA_RW_ID}:1", first.host_gid);
+    let uid_map = format!("{} {android_uid} 1\n", spec.host_uid);
     // Linux checks the creator's fsuid AND fsgid before applying setgid
     // inheritance. MediaProvider's primary GID must therefore be mapped too;
     // the collection's setgid bit still gives files the normal host group.
-    let primary_gid_mapping = format!("{}:{android_uid}:1", spec.subordinate_gids.start);
+    let gid_map = format!(
+        "{} {ANDROID_MEDIA_RW_ID} 1\n{} {android_uid} 1\n",
+        first.host_gid, spec.subordinate_gids.start
+    );
     let parent_pid = unsafe { libc::getpid() };
-    let mut command = droidloom_cpu_placement::command("unshare");
-    command
-        .args(["--user", "--map-users"])
-        .arg(&uid_mapping)
-        .arg("--map-groups")
-        .arg(&gid_mapping)
-        .arg("--map-groups")
-        .arg(&primary_gid_mapping)
-        .args(["sleep", "infinity"]);
+    let mut command = droidloom_cpu_placement::command("sleep");
+    command.arg("infinity");
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                || libc::unshare(libc::CLONE_NEWUSER) != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             if libc::getppid() != parent_pid {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Droidloom lifecycle owner exited while creating storage idmap",
-                ));
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
             }
             Ok(())
         });
     }
+    // spawn() returns once the child has executed sleep in its new namespace.
     let mut child = command
         .spawn()
         .map_err(|source| io_error("create shared-storage idmap namespace", source))?;
-    if wait_for_idmap_namespace(
-        &mut child,
-        (spec.host_uid, first.host_gid),
-        android_uid,
-        spec.subordinate_gids.start,
-        proc_root,
-    )? {
-        Ok(Some(child))
-    } else {
-        stop_idmap_namespace(&mut child)?;
-        Err(DevelopmentError::InvalidInput(
-            "shared-storage idmap namespace did not become ready".into(),
-        ))
-    }
-}
-
-fn wait_for_idmap_namespace(
-    child: &mut Child,
-    filesystem_owner: (u32, u32),
-    android_uid: u32,
-    primary_host_gid: u32,
-    proc_root: &Path,
-) -> Result<bool, DevelopmentError> {
     let proc = proc_root.join(child.id().to_string());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|source| io_error("poll shared-storage idmap namespace", source))?
-        {
-            return Err(DevelopmentError::Command {
-                program: "unshare --user for shared storage".into(),
-                status,
-            });
+    for (name, map) in [("uid_map", uid_map), ("gid_map", gid_map)] {
+        if let Err(source) = fs::write(proc.join(name), map) {
+            stop_idmap_namespace(&mut child)?;
+            return Err(io_error("map the shared folders' owner to Android's", source));
         }
-        let user_ready = idmap_file_matches(&proc.join("uid_map"), filesystem_owner.0, android_uid);
-        let group_ready =
-            idmap_file_matches(
-                &proc.join("gid_map"),
-                filesystem_owner.1,
-                ANDROID_MEDIA_RW_ID,
-            ) && idmap_file_matches(&proc.join("gid_map"), primary_host_gid, android_uid);
-        if user_ready && group_ready {
-            return Ok(true);
-        }
-        thread::sleep(Duration::from_millis(10));
     }
-    Ok(false)
-}
-
-fn idmap_file_matches(path: &Path, inside: u32, outside: u32) -> bool {
-    fs::read_to_string(path).is_ok_and(|contents| {
-        contents.lines().any(|line| {
-            let ids = line
-                .split_ascii_whitespace()
-                .filter_map(|field| field.parse::<u32>().ok())
-                .collect::<Vec<_>>();
-            ids == [inside, outside, 1]
-        })
-    })
+    Ok(Some(child))
 }
 
 fn stop_idmap_namespace(child: &mut Child) -> Result<(), DevelopmentError> {
@@ -1975,9 +1902,12 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
             .map_err(|source| io_error("create standard device link", source))?;
     }
 
-    mount_filesystem("binder", &dev.join("binderfs"), "")?;
+    let binderfs = binderfs_available();
+    if binderfs {
+        mount_filesystem("binder", &dev.join("binderfs"), "")?;
+    }
     let control = dev.join("binderfs/binder-control");
-    for name in ["binder", "hwbinder", "vndbinder"] {
+    for name in BINDER_DEVICES {
         let binder = dev.join("binderfs").join(name);
         match fs::symlink_metadata(&binder) {
             Ok(metadata) if metadata.file_type().is_char_device() => {}
@@ -1987,8 +1917,12 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
                     binder.display()
                 )));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && binderfs => {
                 add_binder_device(&control, name)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (major, minor) = host_binder_device(name)?;
+                make_device_node(&binder, "c", major, minor, "666")?;
             }
             Err(source) => return Err(io_error("stat Binder device", source)),
         }
@@ -2076,6 +2010,7 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
         create_mount_target(&target)?;
         bind_mount(&text_socket, &target, false)?;
     }
+    // Clipboard, notifications, media players and web links go to the presenter.
     // Audio, the GPU server and the device broker (haptics, camera,
     // fingerprint, location) are separate user brokers. The audio broker's
     // media volume and the device broker's brightness are framework-only
@@ -2085,6 +2020,8 @@ fn create_private_dev(spec: &CellSpec, root: &Path) -> Result<(), DevelopmentErr
     for name in [
         "clipboard",
         "notifications",
+        "media",
+        "links",
         "audio",
         "gpu",
         "haptics",
@@ -2423,6 +2360,47 @@ fn make_device_node(
     }
     // mknod applies the umask; set the exact mode as mknod -m did.
     set_mode(path, mode)
+}
+
+const BINDER_DEVICES: [&str; 3] = ["binder", "hwbinder", "vndbinder"];
+
+fn binderfs_available() -> bool {
+    fs::read_to_string("/proc/filesystems")
+        .is_ok_and(|text| text.lines().any(|line| line.trim_start_matches("nodev").trim() == "binder"))
+}
+
+/// The number of a Binder device the driver made, on a kernel without binderfs
+/// (Debian). The whole host shares these three.
+fn host_binder_device(name: &str) -> Result<(u32, u32), DevelopmentError> {
+    fs::read_to_string(format!("/sys/class/misc/{name}/dev"))
+        .ok()
+        .and_then(|text| {
+            let (major, minor) = text.trim().split_once(':')?;
+            Some((major.parse().ok()?, minor.parse().ok()?))
+        })
+        .ok_or_else(|| {
+            DevelopmentError::InvalidInput(format!(
+                "the kernel has no binderfs and no {name} device; Droidloom needs the binder_linux module, loaded with devices={}",
+                BINDER_DEVICES.join(",")
+            ))
+        })
+}
+
+/// Some distributions ship Binder as a module, and mounting binderfs does not
+/// load it.
+fn load_binder() {
+    if binderfs_available() || host_binder_device(BINDER_DEVICES[0]).is_ok() {
+        return;
+    }
+    let result = droidloom_cpu_placement::command("modprobe")
+        .arg("binder_linux")
+        .arg(format!("devices={}", BINDER_DEVICES.join(",")))
+        .status();
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("droidloom-supervisor: modprobe binder_linux: {status}"),
+        Err(error) => eprintln!("droidloom-supervisor: modprobe binder_linux: {error}"),
+    }
 }
 
 #[repr(C)]
@@ -2960,6 +2938,54 @@ mod tests {
                     .mode()
                     & 0o777,
                 0o444
+            );
+        }
+    }
+
+    #[test]
+    fn stop_namespace_owner_terminates_pid1_without_waiting_on_uncaught_sigterm() {
+        // Spawn a child as PID 1 of a private PID namespace that does not
+        // catch SIGTERM (matching Android `/init`), plus a grandchild inside
+        // the same PID namespace to verify full namespace teardown.
+        let mut child = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--kill-child=KILL",
+                "sh",
+                "-c",
+                "sleep 30 & exec sleep 30",
+            ])
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pid1 = Vec::new();
+        while Instant::now() < deadline {
+            pid1 = direct_child_pids(child.id());
+            if !pid1.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !pid1.is_empty(),
+            "expected unshare to spawn a PID 1 child inside the namespace"
+        );
+
+        let started = Instant::now();
+        stop_namespace_owner(&mut child).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "namespace teardown should not block on uncaught SIGTERM (took {elapsed:?})"
+        );
+        for pid in pid1 {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "PID 1 child {pid} must be reaped before stop_namespace_owner returns"
             );
         }
     }

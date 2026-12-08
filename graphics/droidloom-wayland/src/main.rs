@@ -5,8 +5,13 @@
 mod activation;
 mod clipboard;
 mod clock;
+mod colour;
+mod content_threads;
+mod controllers;
+mod cpu_floor;
 mod density;
 mod display_power;
+mod exact_placement;
 mod fence_wakeup;
 mod frame_timeline;
 mod gpu_layouts;
@@ -15,13 +20,17 @@ mod input;
 mod input_time;
 mod insets;
 mod keyboard_layout;
+mod keys;
 mod layers;
+mod links;
+mod media;
 mod notifications;
 mod presentation_audit;
 mod readiness;
 mod resize;
 mod scroll;
 mod text_input;
+mod title_bar;
 mod titles;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -71,6 +80,7 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
+use smithay_client_toolkit::shm::Shm;
 use thiserror::Error;
 use wayland_client::globals::{BindError, registry_queue_init};
 use wayland_client::protocol::{
@@ -104,6 +114,9 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
+};
 use wayland_protocols_wlr::output_power_management::v1::client::{
     zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
     zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
@@ -115,6 +128,9 @@ const RELEASE_POLL_FALLBACK: Duration = Duration::from_millis(4);
 /// The longest a suspended task keeps running while SurfaceFlinger composes
 /// the frame that takes its buffers off the window.
 const HIDE_GRACE: Duration = Duration::from_millis(250);
+/// How long a task keeps its composition targets after `SurfaceFlinger` last
+/// composed it: the time `SurfaceFlinger` keeps its `RenderEngine` after a draw.
+const IDLE_TARGETS: Duration = Duration::from_secs(10);
 const LEFT_BUTTON: u32 = 0x110;
 const FRACTIONAL_SCALE_DENOMINATOR: u32 = 120;
 const MAX_BUFFER_DIMENSION: u32 = 16_384;
@@ -252,8 +268,14 @@ struct FrameFeedback {
 struct SceneFeedback {
     proxy: WpPresentationFeedback,
     scene: u64,
+    /// Layer, frame and presenter arrival time (zero if unavailable).
+    lane_frames: Vec<(u64, u64, u64)>,
     configure_serial: u32,
     grant: Option<frame_timeline::Identity>,
+    // CLOCK_MONOTONIC times of the consumed grant. Zero means untargeted.
+    latch_ns: u64,
+    target_ns: u64,
+    reserved_ns: u64,
 }
 const MAX_SCENE_FEEDBACK: usize = 8;
 
@@ -267,6 +289,8 @@ struct TaskWindow {
     /// Asks Denial to draw the titlebar. Held here, not by SCTK, so it can be
     /// destroyed before the toplevel as xdg-decoration requires.
     decoration: Option<ZxdgToplevelDecorationV1>,
+    /// Ours, where the compositor has no titlebar to draw.
+    title_bar: Option<title_bar::TitleBar>,
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     sync_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
@@ -276,11 +300,17 @@ struct TaskWindow {
     resize: resize::Pending,
     configure_serial: u32,
     refresh_millihz: u32,
+    /// The output's turn on its panel that Denial last suggested for the
+    /// window's buffers, sent with each configure as the task's hint.
+    transform: Transform,
     entered_outputs: Vec<wl_output::WlOutput>,
     presentation_output: Option<wl_output::WlOutput>,
     /// The density last sent for the task; None before the first.
     density_dpi: Option<u32>,
     targets: BTreeMap<BufferId, RenderTarget>,
+    /// When `SurfaceFlinger` last composed into, or was given, this task's
+    /// composition targets; None without a pool.
+    targets_used: Option<Instant>,
     pending: VecDeque<PendingFrame>,
     presentation_feedback: Vec<FrameFeedback>,
     scene_feedback: Vec<SceneFeedback>,
@@ -301,8 +331,13 @@ struct TaskWindow {
     /// Held while a shown Android window has `FLAG_KEEP_SCREEN_ON`. Denial
     /// keeps its displays on only while this window is visible.
     idle_inhibitor: Option<ZwpIdleInhibitorV1>,
-    /// The Android window hid the status bar, and the toplevel asked to be
-    /// fullscreen. The compositor decides; this only avoids repeating.
+    /// The Android window hid the status bar.
+    immersive: bool,
+    /// The host shows this window the way a phone does, filling the screen
+    /// under its own status bar.
+    phone: bool,
+    /// The toplevel asked to be fullscreen. The compositor decides; this only
+    /// avoids repeating.
     fullscreen: bool,
     /// Present while Android lays the window out around the on-screen
     /// keyboard instead of the compositor moving it.
@@ -311,6 +346,11 @@ struct TaskWindow {
     keyboard_logical: u32,
     /// The covered height last sent to Android, in buffer pixels.
     keyboard_sent: Option<u32>,
+    /// The refresh rates last sent to Android (mHz, the user's first).
+    refresh_rates_sent: Vec<u32>,
+    /// The frame rate Android's display mode asks for on this object (mHz,
+    /// zero for none). The bootstrap's applies to every task without one.
+    frame_rate: u32,
     unmap_requested: bool,
     closing: bool,
 }
@@ -320,8 +360,33 @@ impl TaskWindow {
         self.package == BOOTSTRAP_PACKAGE
     }
 
+    /// An immersive app takes a phone's whole screen, as it does on Android.
+    /// On a desktop it stays in its window, as in Android's desktop mode:
+    /// the user makes it fullscreen.
+    fn update_fullscreen(&mut self) {
+        let fullscreen = self.immersive && self.phone;
+        if self.fullscreen != fullscreen
+            && let Some(window) = self.window.as_ref().filter(|_| !self.closing)
+        {
+            if fullscreen {
+                window.set_fullscreen(None);
+            } else {
+                window.unset_fullscreen();
+            }
+            self.fullscreen = fullscreen;
+        }
+    }
+
     fn accepts_present(&self) -> bool {
         !self.headless() && self.window.is_some() && !self.unmap_requested && !self.closing
+    }
+
+    /// Since when the composition targets are idle. A composed frame waiting
+    /// for its turn on the frame timeline still holds one of them: the
+    /// endpoint counts it in flight, so releasing the pool now would fail.
+    /// It counts again once that frame is shown or dropped.
+    fn targets_idle_since(&self) -> Option<Instant> {
+        self.targets_used.filter(|_| self.timeline.queued.is_none())
     }
 
     fn visibility(&self) -> Visibility {
@@ -374,9 +439,11 @@ fn clear_contact_state(
 struct App {
     activation: activation::Activation,
     layer_globals: layers::Globals,
+    colour: colour::Colour,
     clipboard: clipboard::Clipboard,
     clipboard_inputs: VecDeque<(TaskObjectId, InputEvent, u64)>,
     text_input: text_input::TextInput,
+    links: links::Links,
     /// Android's hint for each group of the host keymap, and the active group.
     keyboard_groups: Vec<keyboard_layout::Hint>,
     keyboard_group: u32,
@@ -392,9 +459,20 @@ struct App {
     dmabuf_state: DmabufState,
     feedback: Option<DmabufFeedback>,
     compositor: CompositorState,
+    shm: Shm,
+    title_bars: Option<title_bar::TitleBars>,
     xdg_shell: XdgShell,
     insets_manager: Option<insets::DenialInsetsManagerV1>,
+    /// Gives a window its launcher icon by name, for compositors that look
+    /// icons up by app id alone.
+    toplevel_icons: Option<XdgToplevelIconManagerV1>,
     frame_timeline_manager: Option<frame_timeline::Manager>,
+    cpu_floors: cpu_floor::Floors,
+    content_threads: content_threads::ContentThreads,
+    /// The task whose content threads Denial counts: the last one to ask.
+    /// An app relaunched before its old window closes has two tasks, and
+    /// only the old one's going may not stop the counting.
+    content_owner: Option<TaskObjectId>,
     clock: clock::Clock,
     viewporter: WpViewporter,
     fractional_scale_manager: WpFractionalScaleManagerV1,
@@ -408,10 +486,10 @@ struct App {
     window_policy: WindowPolicyStore,
     /// The density each task gets on the output it is on.
     densities: density::Densities,
+    controllers: controllers::Controllers,
     titles: titles::Titles,
-    /// The task last given a density, and the density last sent for new tasks.
-    density_task: Option<TaskObjectId>,
-    new_task_density: Option<u32>,
+    /// The density last sent for Android's display.
+    display_density: Option<u32>,
     endpoint: Option<DenialEndpoint>,
     tasks: BTreeMap<TaskObjectId, TaskWindow>,
     task_work: readiness::Tasks,
@@ -562,6 +640,177 @@ impl App {
         )
     }
 
+    /// The rates the task's output switches between without a modeset; the
+    /// bootstrap's are those of the task its refresh comes from.
+    fn task_refresh_rates(&self, object: TaskObjectId) -> Vec<u32> {
+        let Some(task) = self.tasks.get(&object) else {
+            return Vec::new();
+        };
+        if task.package != BOOTSTRAP_PACKAGE {
+            return task.timeline.refresh_rates.clone();
+        }
+        self.tasks
+            .iter()
+            .filter(|(_, task)| {
+                task.package != BOOTSTRAP_PACKAGE
+                    && !task.closing
+                    && !task.entered_outputs.is_empty()
+            })
+            .max_by_key(|(object, _)| self.task_refresh_millihz(**object))
+            .map(|(_, task)| task.timeline.refresh_rates.clone())
+            .unwrap_or_default()
+    }
+
+    /// Tells Android, for each configured task, the rates its output
+    /// switches between, when they changed: Android offers them as modes.
+    fn update_refresh_rates(&mut self) -> Result<(), PresenterError> {
+        let objects = self.tasks.keys().copied().collect::<Vec<_>>();
+        for object in objects {
+            let rates = self.task_refresh_rates(object);
+            let task = &self.tasks[&object];
+            if task.configure_serial == 0 || task.closing || task.refresh_rates_sent == rates {
+                continue;
+            }
+            self.endpoint
+                .as_ref()
+                .ok_or(PresenterError::Configuration("endpoint disappeared"))?
+                .send_refresh_rates(object, &rates)?;
+            self.tasks.get_mut(&object).unwrap().refresh_rates_sent = rates;
+        }
+        Ok(())
+    }
+
+    /// Gives each task's surface the frame rate Android's display mode asks
+    /// for: its own, else the bootstrap display's, which every task shares.
+    fn apply_frame_rates(&mut self) {
+        let shared = self
+            .tasks
+            .values()
+            .find(|task| task.package == BOOTSTRAP_PACKAGE)
+            .map_or(0, |task| task.frame_rate);
+        for task in self.tasks.values_mut() {
+            if task.package == BOOTSTRAP_PACKAGE {
+                continue;
+            }
+            let rate = if task.frame_rate != 0 {
+                task.frame_rate
+            } else {
+                shared
+            };
+            if task.timeline.frame_rate_sent == rate {
+                continue;
+            }
+            if let Some(surface) = task.timeline.surface.as_ref() {
+                surface.set_frame_rate(rate);
+            }
+            task.timeline.frame_rate_sent = rate;
+        }
+    }
+
+    /// Denial asks `utilization` for the threads that draw the task whose
+    /// surface timeline is `proxy`: its app's.
+    fn cpu_floor_asked(&mut self, proxy: &frame_timeline::SurfaceTimelineProxy, utilization: u32) {
+        let Some(task) = self.tasks.values_mut().find(|task| {
+            task.timeline
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.is(proxy))
+        }) else {
+            return;
+        };
+        if task.package == BOOTSTRAP_PACKAGE || task.timeline.cpu_floor == utilization {
+            return;
+        }
+        task.timeline.cpu_floor = utilization;
+        self.cpu_floors.set(&task.package, utilization);
+    }
+
+    fn task_id_of_timeline(
+        &self,
+        proxy: &frame_timeline::SurfaceTimelineProxy,
+    ) -> Option<TaskObjectId> {
+        self.tasks.iter().find_map(|(object, task)| {
+            task.timeline
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.is(proxy))
+                .then_some(*object)
+        })
+    }
+
+    /// Denial wants the threads that make the content of the task whose
+    /// surface timeline is `proxy`, or no longer does.
+    fn content_threads_wanted(
+        &mut self,
+        proxy: &frame_timeline::SurfaceTimelineProxy,
+        wanted: bool,
+    ) {
+        let Some(object) = self.task_id_of_timeline(proxy) else {
+            return;
+        };
+        let Some(task) = self.tasks.get_mut(&object) else {
+            return;
+        };
+        if task.package == BOOTSTRAP_PACKAGE || task.timeline.content_wanted == wanted {
+            return;
+        }
+        task.timeline.content_wanted = wanted;
+        let package = task.package.clone();
+        if wanted {
+            self.content_owner = Some(object);
+            self.content_threads.want(&package, true);
+        } else if self.content_owner == Some(object) {
+            self.content_owner = None;
+            self.content_threads.want(&package, false);
+        }
+    }
+
+    /// Denial asks `utilization` and `ceiling` for thread `tid` of the task
+    /// whose surface timeline is `proxy`.
+    fn thread_floor_asked(
+        &mut self,
+        proxy: &frame_timeline::SurfaceTimelineProxy,
+        tid: u32,
+        utilization: u32,
+        ceiling: u32,
+    ) {
+        let Some(object) = self
+            .task_id_of_timeline(proxy)
+            .filter(|object| self.content_owner == Some(*object))
+        else {
+            return;
+        };
+        let Some(task) = self.tasks.get(&object) else {
+            return;
+        };
+        let package = task.package.clone();
+        self.content_threads
+            .floor(&package, tid, utilization, ceiling);
+    }
+
+    /// Passes the counters droidloomd opened on to Denial.
+    fn pump_content_threads(&mut self) {
+        let handovers: Vec<_> = self.content_threads.handovers().collect();
+        for handover in handovers {
+            let Some(surface) = self
+                .content_owner
+                .and_then(|object| self.tasks.get(&object))
+                .filter(|task| task.package == handover.package && task.timeline.content_wanted)
+                .and_then(|task| task.timeline.surface.as_ref())
+            else {
+                continue;
+            };
+            for tid in handover.removed {
+                surface.remove_content_thread(tid);
+            }
+            for (tid, counters) in &handover.added {
+                for counter in counters {
+                    surface.add_content_thread(*tid, counter.as_fd());
+                }
+            }
+        }
+    }
+
     fn output_refresh_millihz(&self, output: &wl_output::WlOutput) -> Option<u32> {
         self.output_state.info(output).and_then(|info| {
             info.modes
@@ -578,9 +827,9 @@ impl App {
             return Ok(());
         };
         if task.headless() {
-            return self.update_new_task_density(object);
+            return self.update_display_density(object);
         }
-        if task.configure_serial == 0 {
+        if task.configure_serial == 0 || task.closing {
             return Ok(());
         }
         let name = select_surface_output(
@@ -599,36 +848,26 @@ impl App {
             if let Some(task) = self.tasks.get_mut(&object) {
                 task.density_dpi = Some(dpi);
             }
-            self.density_task = Some(object);
         }
-        let bootstrap = self
-            .tasks
-            .iter()
-            .find_map(|(object, task)| task.headless().then_some(*object));
-        bootstrap.map_or(Ok(()), |bootstrap| self.update_new_task_density(bootstrap))
+        Ok(())
     }
 
-    /// Tells Android, on the bootstrap display's object, the density to
-    /// create tasks at, so an activity starts laid out for its window instead
-    /// of being relaunched when the window's density arrives. A new window
-    /// most likely opens where the last one got its density; with no window
-    /// open it is the density of the largest output.
-    fn update_new_task_density(&mut self, bootstrap: TaskObjectId) -> Result<(), PresenterError> {
-        let last = self
-            .density_task
-            .and_then(|object| self.tasks.get(&object))
-            .and_then(|task| task.density_dpi);
-        let Some(dpi) = last.or_else(|| self.largest_output_density()) else {
+    /// Tells Android, on the bootstrap display's object, the density of its
+    /// display: that of the largest output, the one its canvas is. Processes
+    /// without an activity (browser renderers, services) and the application
+    /// context lay out at the display's density, not a window's.
+    fn update_display_density(&mut self, bootstrap: TaskObjectId) -> Result<(), PresenterError> {
+        let Some(dpi) = self.largest_output_density() else {
             return Ok(());
         };
-        if self.new_task_density == Some(dpi) {
+        if self.display_density == Some(dpi) {
             return Ok(());
         }
         self.endpoint
             .as_ref()
             .ok_or(PresenterError::Configuration("endpoint disappeared"))?
             .send_density(bootstrap, dpi)?;
-        self.new_task_density = Some(dpi);
+        self.display_density = Some(dpi);
         Ok(())
     }
 
@@ -682,14 +921,50 @@ impl App {
         Ok(())
     }
 
+    /// Denial suggested a new turn for the window's buffers: the output's on
+    /// its panel. A configured task gets it at once, in its configure again,
+    /// as a cadence change is sent.
+    fn update_task_transform(
+        &mut self,
+        object: TaskObjectId,
+        transform: Transform,
+    ) -> Result<(), PresenterError> {
+        let task = self
+            .tasks
+            .get_mut(&object)
+            .ok_or(PresenterError::UnknownTask(object))?;
+        if task.transform == transform {
+            return Ok(());
+        }
+        task.transform = transform;
+        if task.configure_serial == 0 || task.closing {
+            return Ok(());
+        }
+        self.endpoint
+            .as_mut()
+            .ok_or(PresenterError::Configuration("endpoint disappeared"))?
+            .send_configure(
+                object,
+                task.configure_serial,
+                task.buffer_size.0,
+                task.buffer_size.1,
+                task.applied_scale_120,
+                FRACTIONAL_SCALE_DENOMINATOR,
+                transform,
+                task.refresh_millihz,
+            )?;
+        Ok(())
+    }
+
     fn update_task_refresh(&mut self, object: TaskObjectId) -> Result<(), PresenterError> {
         self.update_task_density(object)?;
+        self.update_refresh_rates()?;
         let refresh = self.task_refresh_millihz(object);
         let task = self
             .tasks
             .get_mut(&object)
             .ok_or(PresenterError::UnknownTask(object))?;
-        if task.configure_serial == 0 || task.refresh_millihz == refresh {
+        if task.configure_serial == 0 || task.closing || task.refresh_millihz == refresh {
             return Ok(());
         }
         // A cadence change preserves the configure's allocation generation.
@@ -704,7 +979,7 @@ impl App {
                 task.buffer_size.1,
                 task.applied_scale_120,
                 FRACTIONAL_SCALE_DENOMINATOR,
-                Transform::Normal,
+                task.transform,
                 refresh,
             )?;
         task.refresh_millihz = refresh;
@@ -878,12 +1153,13 @@ impl App {
     ) -> Result<(), PresenterError> {
         let headless = package == BOOTSTRAP_PACKAGE;
         if headless {
-            // A new Android: it has not been told a density for new tasks.
-            self.new_task_density = None;
+            // A new Android: it has not been told its display's density.
+            self.display_density = None;
         }
         if !headless && let Err(error) = self.window_policy.reload_policy() {
             eprintln!("Droidloom kept the last valid window policy: {error}");
         }
+        let mut title_bar = None;
         let (window, decoration, viewport, fractional_scale, sync_surface, keyboard_inset) =
             if headless {
                 (None, None, None, None, None, None)
@@ -891,7 +1167,7 @@ impl App {
                 let surface = self.compositor.create_surface(qh);
                 // The compositor draws the titlebar that moves the window: the
                 // whole surface belongs to the Android app. One without
-                // xdg-decoration leaves the window undecorated. The decoration is
+                // xdg-decoration gets a title bar of ours above that surface. The decoration is
                 // ours rather than SCTK's: SCTK destroys it only when its last
                 // Window clone drops, after we have destroyed the toplevel.
                 let window = self
@@ -906,9 +1182,24 @@ impl App {
                     decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
                     decoration
                 });
-                window.set_title(self.titles.title(package));
+                let (title, icon) = self.titles.launcher(package);
+                title_bar = self
+                    .title_bars
+                    .as_ref()
+                    .and_then(|bars| bars.create(&window, &self.shm, &title, qh));
+                window.set_title(title);
                 window.set_app_id(package.to_owned());
+                if let (Some(manager), Some(name)) = (&self.toplevel_icons, icon) {
+                    let icon = manager.create_icon(qh, ());
+                    icon.set_name(name);
+                    manager.set_icon(window.xdg_toplevel(), Some(&icon));
+                    // The toplevel keeps the icon it was given.
+                    icon.destroy();
+                }
                 window.set_min_size(Some((1, 1)));
+                if self.window_policy.opens_maximized(package) {
+                    window.set_maximized();
+                }
                 if let Some(manager) = &self.insets_manager {
                     manager.set_self_managed(window.wl_surface());
                 }
@@ -962,6 +1253,7 @@ impl App {
                 input_route: None,
                 window,
                 decoration,
+                title_bar,
                 viewport,
                 fractional_scale,
                 sync_surface,
@@ -971,6 +1263,7 @@ impl App {
                 resize: resize::Pending::new(FRACTIONAL_SCALE_DENOMINATOR),
                 configure_serial: 0,
                 refresh_millihz: 60_000,
+                transform: Transform::Normal,
                 entered_outputs: Vec::new(),
                 presentation_output: None,
                 density_dpi: None,
@@ -987,15 +1280,21 @@ impl App {
                 focused: false,
                 suspended: false,
                 hide_due: None,
+                targets_used: None,
                 idle_inhibitor: None,
+                immersive: false,
+                phone: self.window_policy.is_mobile(),
                 fullscreen: false,
                 keyboard_inset,
                 keyboard_logical: 0,
                 keyboard_sent: None,
+                refresh_rates_sent: Vec::new(),
+                frame_rate: 0,
                 unmap_requested: false,
                 closing: false,
             },
         );
+        self.apply_frame_rates();
         let formats = self.published_formats()?;
         self.endpoint
             .as_mut()
@@ -1064,6 +1363,11 @@ impl App {
         let scale_120 = configure.scale_120;
         let buffer_width = scale_dimension(width, scale_120)?;
         let buffer_height = scale_dimension(height, scale_120)?;
+        if let Some(task) = self.tasks.get_mut(&object)
+            && let (Some(bar), Some(window)) = (&mut task.title_bar, &task.window)
+        {
+            bar.fit(window, configure.size, scale_120);
+        }
         let needs_configure = {
             let task = self
                 .tasks
@@ -1106,6 +1410,8 @@ impl App {
         }
         self.update_task_density(object)?;
         self.update_task_keyboard_inset(object)?;
+        // Before the configure, so Android connects the display with them.
+        self.update_refresh_rates()?;
         self.endpoint
             .as_mut()
             .ok_or(PresenterError::Configuration("endpoint disappeared"))?
@@ -1116,7 +1422,9 @@ impl App {
                 buffer_height,
                 scale_120,
                 FRACTIONAL_SCALE_DENOMINATOR,
-                Transform::Normal,
+                self.tasks
+                    .get(&object)
+                    .map_or(Transform::Normal, |task| task.transform),
                 refresh,
             )?;
         self.task_work.mark(object, readiness::CONFIG);
@@ -1183,11 +1491,13 @@ impl App {
                 return Err(error.into());
             }
         }
-        self.tasks.get_mut(&object).unwrap().targets.extend(
+        let task = self.tasks.get_mut(&object).unwrap();
+        task.targets.extend(
             targets
                 .into_iter()
                 .map(|target| (target.metadata.id, target)),
         );
+        task.targets_used = Some(Instant::now());
         eprintln!(
             "Droidloom composition targets: object={} configure={serial} size={width}x{height} buffers={TARGET_POOL_LENGTH}",
             object.0
@@ -1403,6 +1713,14 @@ impl App {
             return Ok(());
         }
 
+        if let Some(task) = self.tasks.get_mut(&object)
+            && task
+                .targets
+                .get(&frame.buffer)
+                .is_some_and(|target| target.host_owned)
+        {
+            task.targets_used = Some(Instant::now());
+        }
         // Import only buffers that will actually be attached to a visible
         // surface. Android's hidden bootstrap frames and superseded resize
         // targets must not fill the compositor's pending DMA-BUF import queue.
@@ -1733,8 +2051,17 @@ impl App {
         self.task_work.remove(object);
         self.activation.remove(object);
         if let Some(mut task) = self.tasks.remove(&object) {
+            // The app may live on without a window; its floor goes with it.
+            if task.timeline.cpu_floor != 0 {
+                self.cpu_floors.set(&task.package, 0);
+            }
+            if task.timeline.content_wanted && self.content_owner == Some(object) {
+                self.content_owner = None;
+                self.content_threads.want(&task.package, false);
+            }
             task.timeline.stop();
             // Before the Window drops and SCTK destroys the toplevel.
+            task.title_bar = None;
             if let Some(decoration) = task.decoration.take() {
                 decoration.destroy();
             }
@@ -1811,6 +2138,7 @@ impl App {
         // destroy the role explicitly and let the remaining surface/buffer
         // objects drain independently. xdg-decoration requires the
         // decoration to go first; Smithay disconnects us otherwise.
+        task.title_bar = None;
         if let Some(decoration) = task.decoration.take() {
             decoration.destroy();
         }
@@ -1957,23 +2285,12 @@ impl App {
                 }
             }
             EndpointAction::SetFullscreen { object, fullscreen } => {
-                // An immersive Android app hid its status bar: ask for the
-                // whole output, as a native fullscreen app would, and give it
-                // back when the app shows the bar again.
                 let task = self
                     .tasks
                     .get_mut(&object)
                     .ok_or(PresenterError::UnknownTask(object))?;
-                if task.fullscreen != fullscreen
-                    && let Some(window) = task.window.as_ref().filter(|_| !task.closing)
-                {
-                    if fullscreen {
-                        window.set_fullscreen(None);
-                    } else {
-                        window.unset_fullscreen();
-                    }
-                    task.fullscreen = fullscreen;
-                }
+                task.immersive = fullscreen;
+                task.update_fullscreen();
             }
             EndpointAction::RequestActivation { object } => {
                 self.display_power.android_may_wake(Instant::now());
@@ -2004,8 +2321,20 @@ impl App {
             EndpointAction::TimelinesBound { .. }
             | EndpointAction::ConfigureAcknowledged { .. }
             | EndpointAction::SupersededPresentDiscarded { .. }
-            | EndpointAction::Pong { .. }
-            | EndpointAction::SetFrameRate { .. } => {}
+            | EndpointAction::Pong { .. } => {}
+            EndpointAction::SetFrameRate { object, millihz } => {
+                if let Some(task) = self.tasks.get_mut(&object) {
+                    if task.frame_rate != millihz {
+                        eprintln!(
+                            "Droidloom: Android's display mode asks for {} Hz ({})",
+                            f64::from(millihz) / 1000.0,
+                            task.package
+                        );
+                    }
+                    task.frame_rate = millihz;
+                    self.apply_frame_rates();
+                }
+            }
             EndpointAction::SetContentState { object, flags } => {
                 self.tasks
                     .get_mut(&object)
@@ -2069,6 +2398,17 @@ impl App {
                     .with_task_density()
                     .with_task_parents()
                     .with_task_fullscreen();
+                // Android offers the output's rates as display modes only
+                // when the compositor switches to the one it chooses.
+                let endpoint = if self
+                    .frame_timeline_manager
+                    .as_ref()
+                    .is_some_and(|manager| manager.version() >= 2)
+                {
+                    endpoint.with_refresh_rates()
+                } else {
+                    endpoint
+                };
                 // Only a compositor that reports its keyboard's height lets
                 // Android lay windows out around it.
                 let endpoint = if self
@@ -2349,6 +2689,24 @@ impl App {
     }
 
     fn pump_direct_input(&mut self) -> Result<(), PresenterError> {
+        for change in self.controllers.take() {
+            let result = match change {
+                controllers::Change::Added(id, fd) => self.direct_input.add_controller(id, fd),
+                controllers::Change::Removed(id) => self.direct_input.remove_controller(id),
+            };
+            if let Err(error) = result {
+                eprintln!("Droidloom controllers: {error}");
+            }
+        }
+        // Controllers follow the keyboard: the focused task's current route.
+        let route = self
+            .focused
+            .and_then(|object| self.tasks.get(&object))
+            .filter(|task| !task.closing)
+            .and_then(|task| task.input_route);
+        if let Err(error) = self.direct_input.set_controller_focus(route) {
+            eprintln!("Droidloom controllers: {error}");
+        }
         if let Err(error) = self.direct_input.flush() {
             eprintln!("Droidloom input: {error}");
         }
@@ -2388,6 +2746,67 @@ impl App {
             self.text_input.disconnect();
         }
         self.update_text_input();
+    }
+
+    /// Only a peer that asks for targets when it composes gets them back
+    /// after its pool is released.
+    fn idle_targets_deadline(&self) -> Option<Instant> {
+        if !self
+            .endpoint
+            .as_ref()
+            .is_some_and(DenialEndpoint::lazy_render_targets)
+        {
+            return None;
+        }
+        self.tasks
+            .values()
+            .filter_map(TaskWindow::targets_idle_since)
+            .min()
+            .map(|used| used + IDLE_TARGETS)
+    }
+
+    /// Release the composition targets of tasks `SurfaceFlinger` stopped
+    /// composing; it asks for a new pool when it composes again.
+    fn release_idle_targets(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        now: Instant,
+    ) -> Result<(), PresenterError> {
+        if self.idle_targets_deadline().is_none_or(|due| now < due) {
+            return Ok(());
+        }
+        let idle = self
+            .tasks
+            .iter_mut()
+            .filter(|(_, task)| {
+                task.targets_idle_since()
+                    .is_some_and(|used| now >= used + IDLE_TARGETS)
+            })
+            .filter_map(|(object, task)| {
+                task.targets_used = None;
+                // Android dropped a closing task, and the endpoint with it:
+                // nothing more may be sent about it, its cleanup frees them.
+                (!task.closing).then_some(*object)
+            })
+            .collect::<Vec<_>>();
+        for object in idle {
+            let live = self.tasks.get(&object).is_some_and(|task| {
+                task.targets
+                    .values()
+                    .any(|target| target.host_owned && !target.retired)
+            });
+            if live {
+                eprintln!(
+                    "Droidloom composition targets: object={} released after {} s without \
+                     composition",
+                    object.0,
+                    IDLE_TARGETS.as_secs()
+                );
+                self.replace_composed_root(qh, object)?;
+                self.retire_host_targets(object)?;
+            }
+        }
+        Ok(())
     }
 
     fn hide_deadline(&self) -> Option<Instant> {
@@ -2476,9 +2895,15 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_transform: wl_output::Transform,
+        surface: &wl_surface::WlSurface,
+        new_transform: wl_output::Transform,
     ) {
+        let Some(object) = self.task_for_surface(surface) else {
+            return;
+        };
+        if let Err(error) = self.update_task_transform(object, clockwise_turn(new_transform)) {
+            self.fail(&error);
+        }
     }
 
     fn frame(
@@ -2622,6 +3047,12 @@ impl WindowHandler for App {
         if !task.accepts_present() {
             return;
         }
+        // Denial tiles a window on all four edges only where it runs its phone
+        // layout; a window can move between that and a desktop monitor. Other
+        // compositors tile desktop windows so: there the session mode decides.
+        task.phone = self.window_policy.is_mobile()
+            || (self.insets_manager.is_some() && configure.is_tiled());
+        task.update_fullscreen();
         let suspended = configure.state.contains(WindowState::SUSPENDED);
         if task.suspended != suspended {
             let before = task.visibility();
@@ -2643,12 +3074,22 @@ impl WindowHandler for App {
         let task = &self.tasks[&object];
         let package = task.package.clone();
         let previous = task.resize.logical_size(task.logical_size);
-        let requested_width = configure.new_size.0.map(NonZeroU32::get);
-        let requested_height = configure.new_size.1.map(NonZeroU32::get);
+        let mut bounds = configure.suggested_bounds;
+        let (requested_width, requested_height) =
+            match self.tasks.get_mut(&object).and_then(|task| task.title_bar.as_mut()) {
+                Some(bar) => {
+                    let content = bar.content(&configure);
+                    bounds = bounds.map(|bounds| bar.bounds(bounds));
+                    content
+                }
+                None => (
+                    configure.new_size.0.map(NonZeroU32::get),
+                    configure.new_size.1.map(NonZeroU32::get),
+                ),
+            };
         let size = previous.map_or_else(
             || {
-                let bounds = configure
-                    .suggested_bounds
+                let bounds = bounds
                     .and_then(|(width, height)| LogicalSize::new(width, height).ok());
                 self.window_policy.resolve_initial(
                     &package,
@@ -2835,6 +3276,36 @@ impl PresentationTimeHandler for App {
         }) {
             let task = self.tasks.get_mut(&object).unwrap();
             let observed = task.scene_feedback.swap_remove(index);
+            if let Ok(display_ns) = presentation_timestamp_nanos(time.tv_sec, time.tv_nsec) {
+                for &(layer, frame, arrived_ns) in &observed.lane_frames {
+                    if time.clk_id == libc::CLOCK_MONOTONIC as u32
+                        && let Some(stream) = task.layers.as_ref()
+                    {
+                        stream.lane_presented(
+                            layer,
+                            frame,
+                            observed.latch_ns,
+                            display_ns,
+                            u64::from(refresh),
+                        );
+                    }
+                    droidloom_syncobj::frame_trace::presentation(
+                        "lane_frame_presented",
+                        object.0,
+                        frame,
+                        layer,
+                        &[
+                            ("display_ns", display_ns),
+                            ("refresh_ns", u64::from(refresh)),
+                            ("display_sequence", sequence),
+                            ("latch_ns", observed.latch_ns),
+                            ("target_ns", observed.target_ns),
+                            ("reserved_ns", observed.reserved_ns),
+                            ("arrived_ns", arrived_ns),
+                        ],
+                    );
+                }
+            }
             // Late feedback may belong to a previous configure or removed output.
             // The actual buffer-release path remains completely independent.
             let output = outputs
@@ -2941,6 +3412,22 @@ impl PresentationTimeHandler for App {
             };
             let frame = completed.frame;
             let timestamp_nanos = presentation_timestamp_nanos(time.tv_sec, time.tv_nsec)?;
+            let zero_copy = matches!(
+                flags,
+                WEnum::Value(kind) if kind.contains(wp_presentation_feedback::Kind::ZeroCopy)
+            );
+            droidloom_syncobj::frame_trace::presentation(
+                "frame_presented",
+                object.0,
+                frame.0,
+                completed.buffer.0,
+                &[
+                    ("display_ns", timestamp_nanos),
+                    ("refresh_ns", u64::from(refresh)),
+                    ("display_sequence", sequence),
+                    ("zero_copy", u64::from(zero_copy)),
+                ],
+            );
             let task = self.tasks.get_mut(&object).expect("task was just checked");
             if droidloom_syncobj::frame_trace::sampled(frame.0) {
                 droidloom_syncobj::frame_trace::event(
@@ -2965,10 +3452,7 @@ impl PresentationTimeHandler for App {
                 );
             }
             let refresh_period_nanos = presentation_refresh_period(refresh, advertised_refresh)?;
-            let protocol_flags = if matches!(
-                flags,
-                WEnum::Value(kind) if kind.contains(wp_presentation_feedback::Kind::ZeroCopy)
-            ) {
+            let protocol_flags = if zero_copy {
                 presentation_flag::DISPLAYED | presentation_flag::DIRECT_SCANOUT
             } else {
                 presentation_flag::DISPLAYED | presentation_flag::COMPOSITED
@@ -3006,6 +3490,15 @@ impl PresentationTimeHandler for App {
         }) {
             let task = self.tasks.get_mut(&object).unwrap();
             let completed = task.scene_feedback.swap_remove(index);
+            for &(layer, frame, _) in &completed.lane_frames {
+                droidloom_syncobj::frame_trace::presentation(
+                    "lane_frame_discarded",
+                    object.0,
+                    frame,
+                    layer,
+                    &[],
+                );
+            }
             task.timeline
                 .finish(completed.grant, frame_timeline::Terminal::Missed);
             self.task_work
@@ -3029,6 +3522,13 @@ impl PresentationTimeHandler for App {
             self.task_work
                 .mark(object, readiness::TIMELINE | readiness::RELEASES);
             let frame = completed.frame;
+            droidloom_syncobj::frame_trace::presentation(
+                "frame_discarded",
+                object.0,
+                frame.0,
+                completed.buffer.0,
+                &[],
+            );
             if droidloom_syncobj::frame_trace::sampled(frame.0) {
                 droidloom_syncobj::frame_trace::event(
                     "discarded",
@@ -3076,8 +3576,7 @@ impl SeatHandler for App {
                 })
                 .map_err(|error| error.to_string()),
             Capability::Pointer if self.pointer.is_none() => self
-                .seat_state
-                .get_pointer(qh, &seat)
+                .open_pointer(qh, &seat)
                 .map(|pointer| {
                     self.input_timestamps.pointer(&pointer, qh);
                     self.pointer = Some(pointer);
@@ -3131,6 +3630,7 @@ impl SeatHandler for App {
                 self.retire_contacts(None);
                 self.input_timestamps.remove(input_time::Device::Pointer);
                 self.pointer = None;
+                self.forget_title_bar_pointer();
             }
             Capability::Touch
                 if self
@@ -3217,7 +3717,7 @@ impl KeyboardHandler for App {
                         object,
                         InputEvent::Key {
                             action: KeyAction::Down,
-                            keycode: event.raw_code,
+                            keycode: keys::android_code(event.raw_code, event.keysym),
                             repeat: 0,
                         },
                         time,
@@ -3245,7 +3745,7 @@ impl KeyboardHandler for App {
                         object,
                         InputEvent::Key {
                             action: KeyAction::Down,
-                            keycode: event.raw_code,
+                            keycode: keys::android_code(event.raw_code, event.keysym),
                             repeat: 1,
                         },
                         time,
@@ -3273,7 +3773,7 @@ impl KeyboardHandler for App {
                         object,
                         InputEvent::Key {
                             action: KeyAction::Up,
-                            keycode: event.raw_code,
+                            keycode: keys::android_code(event.raw_code, event.keysym),
                             repeat: 0,
                         },
                         time,
@@ -3328,8 +3828,8 @@ impl KeyboardHandler for App {
 impl PointerHandler for App {
     fn pointer_frame(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
@@ -3351,6 +3851,9 @@ impl PointerHandler for App {
             | PointerEventKind::Release { serial, .. } = event.kind
             {
                 self.clipboard.serial(serial);
+            }
+            if self.title_bar_event(conn, qh, _pointer, event) {
+                continue;
             }
             let object = self.task_for_surface(&event.surface);
             match event.kind {
@@ -3446,8 +3949,8 @@ impl PointerHandler for App {
 impl TouchHandler for App {
     fn down(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         _serial: u32,
         time: u32,
@@ -3460,6 +3963,10 @@ impl TouchHandler for App {
         }
         if id < 0 || self.touch_contacts.contains_key(&id) {
             self.retire_contacts(None);
+        }
+        let finger = (_serial, time, id);
+        if self.title_bar_touched(conn, qh, _touch, &surface, finger, position) {
+            return;
         }
         let Some(object) = self.task_for_surface(&surface) else {
             return;
@@ -3491,14 +3998,17 @@ impl TouchHandler for App {
 
     fn up(
         &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
         _touch: &wl_touch::WlTouch,
         _serial: u32,
         time: u32,
         id: i32,
     ) {
         if self.touch.as_ref() != Some(_touch) {
+            return;
+        }
+        if self.title_bar_released(conn, qh, _touch, (_serial, time, id)) {
             return;
         }
         let Some(contact) = self.touch_contacts.remove(&id) else {
@@ -3603,6 +4113,8 @@ wayland_client::delegate_noop!(App: ignore ZwlrOutputPowerManagerV1);
 wayland_client::delegate_noop!(App: ignore ZwpIdleInhibitManagerV1);
 wayland_client::delegate_noop!(App: ignore ZwpIdleInhibitorV1);
 wayland_client::delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
+wayland_client::delegate_noop!(App: ignore XdgToplevelIconManagerV1);
+wayland_client::delegate_noop!(App: ignore XdgToplevelIconV1);
 
 fn main() {
     eprintln!("DROIDLOOM_DIRECT_INPUT_ABI=1;");
@@ -3643,8 +4155,10 @@ fn run() -> Result<(), PresenterError> {
         socket_path.with_file_name("notifications.sock"),
         host_grants.clone(),
     );
+    let media = media::Bridge::start(socket_path.with_file_name("media.sock"));
     droidloom_cpu_placement::current(droidloom_cpu_placement::Role::Graphics);
     let _notifications = notifications?;
+    let _media = media?;
 
     let render_file = OpenOptions::new()
         .read(true)
@@ -3682,6 +4196,10 @@ fn run() -> Result<(), PresenterError> {
     let qh = event_queue.handle();
     let compositor = CompositorState::bind(&globals, &qh)?;
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
+    let title_bars = ProvidesBoundGlobal::<ZxdgDecorationManagerV1, 1>::bound_global(&xdg_shell)
+        .is_err()
+        .then(|| title_bar::TitleBars::new(&globals, &qh))
+        .flatten();
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
     let fractional_scale_manager: WpFractionalScaleManagerV1 = globals.bind(&qh, 1..=1, ())?;
     let dmabuf_state = DmabufState::new(&globals, &qh);
@@ -3708,7 +4226,9 @@ fn run() -> Result<(), PresenterError> {
             subcompositor: globals.bind(&qh, 1..=1, ())?,
             shm: globals.bind(&qh, 1..=1, ())?,
             alpha: globals.bind(&qh, 1..=1, ()).ok(),
+            placement: globals.bind(&qh, 1..=1, ()).ok(),
         },
+        colour: colour::Colour::bind(&globals, &qh),
         clipboard: clipboard::Clipboard::new(
             socket_path.with_file_name("clipboard.sock"),
             &globals,
@@ -3719,6 +4239,7 @@ fn run() -> Result<(), PresenterError> {
             socket_path.with_file_name("text-input.sock"),
             globals.bind(&qh, 1..=1, ()).ok(),
         )?,
+        links: links::Links::start(socket_path.with_file_name("links.sock"))?,
         keyboard_groups: Vec::new(),
         keyboard_group: 0,
         registry_state: RegistryState::new(&globals),
@@ -3733,9 +4254,15 @@ fn run() -> Result<(), PresenterError> {
         dmabuf_state,
         feedback: None,
         compositor,
+        shm: Shm::bind(&globals, &qh)?,
+        title_bars,
         xdg_shell,
         insets_manager: globals.bind(&qh, 1..=2, ()).ok(),
-        frame_timeline_manager: globals.bind(&qh, 1..=1, ()).ok(),
+        toplevel_icons: globals.bind(&qh, 1..=1, ()).ok(),
+        frame_timeline_manager: globals.bind(&qh, 1..=4, ()).ok(),
+        cpu_floors: cpu_floor::Floors::new(),
+        content_threads: content_threads::ContentThreads::new(),
+        content_owner: None,
         clock: clock::Clock::new(),
         viewporter,
         fractional_scale_manager,
@@ -3746,9 +4273,9 @@ fn run() -> Result<(), PresenterError> {
         listener,
         window_policy,
         densities: density::Densities::load(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME")),
+        controllers: controllers::Controllers::watch(),
         titles: titles::Titles::new(env::var_os("XDG_DATA_HOME"), env::var_os("HOME")),
-        density_task: None,
-        new_task_density: None,
+        display_density: None,
         endpoint: None,
         tasks: BTreeMap::new(),
         task_work: readiness::Tasks::default(),
@@ -3800,6 +4327,7 @@ fn run_presenter_loop(
         app.refresh_frame_timelines(&qh)?;
         app.flush_timeline_frames(&qh)?;
         app.pump_direct_input()?;
+        app.pump_content_threads();
         app.drain_layers(&qh, &mut layer_tasks)?;
         app.pump_text_input();
         app.clipboard.pump(&qh);
@@ -3865,9 +4393,11 @@ fn poll_sources(
     let now = Instant::now();
     app.report_stalled_scenes(now);
     app.hide_overdue(now)?;
+    app.release_idle_targets(&event_queue.handle(), now)?;
     let fallback_deadline = app.task_work.deadline(now, RELEASE_POLL_FALLBACK);
     let stall_deadline = app.stalled_scene_deadline();
     let hide_deadline = app.hide_deadline();
+    let idle_targets_deadline = app.idle_targets_deadline();
     let display_power_deadline = app.display_power.deadline(now);
     // Pending Wayland events must be dispatched before sleeping. The previous
     // fixed timeout masked a missed wakeup here when the socket was drained
@@ -3896,7 +4426,7 @@ fn poll_sources(
             revents: 0,
         });
     }
-    if let Some(fd) = app.densities.fd() {
+    for fd in app.densities.fd().into_iter().chain(app.controllers.fd()) {
         descriptors.push(libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -3910,6 +4440,11 @@ fn poll_sources(
             revents: 0,
         });
     }
+    descriptors.push(libc::pollfd {
+        fd: app.links.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
     if let Some((fd, events)) = app.direct_input.fd() {
         descriptors.push(libc::pollfd {
             fd,
@@ -3969,6 +4504,7 @@ fn poll_sources(
         .chain(fallback_deadline)
         .chain(stall_deadline)
         .chain(hide_deadline)
+        .chain(idle_targets_deadline)
         .chain(display_power_deadline)
         .min();
     let timeout = if app.task_work.pending() {
@@ -4002,6 +4538,21 @@ fn poll_sources(
         for object in objects {
             app.update_task_density(object)?;
         }
+    }
+    let controllers = app.controllers.fd();
+    if descriptors
+        .iter()
+        .any(|event| Some(event.fd) == controllers && event.revents & libc::POLLIN != 0)
+    {
+        app.controllers.readable();
+    }
+    let links = app.links.fd();
+    if descriptors
+        .iter()
+        .any(|event| event.fd == links && event.revents & libc::POLLIN != 0)
+        && let Some(link) = app.links.next()
+    {
+        app.activation.open_link(&event_queue.handle(), link);
     }
     app.direct_input.notify_ready(descriptors);
     if app
@@ -4158,6 +4709,17 @@ fn output_scale_120(size: (u32, u32), logical: Option<(u32, u32)>, scale_factor:
             u32::try_from((pixels * 120 + logical / 2) / logical).unwrap_or(u32::MAX)
         }
         _ => u32::try_from(scale_factor.max(1)).unwrap_or(1) * FRACTIONAL_SCALE_DENOMINATOR,
+    }
+}
+
+/// Wayland's transforms turn counter-clockwise; the protocol's clockwise.
+/// A flipped output has no hint: its buffers stay upright.
+fn clockwise_turn(transform: wl_output::Transform) -> Transform {
+    match transform {
+        wl_output::Transform::_90 => Transform::Rotate270,
+        wl_output::Transform::_180 => Transform::Rotate180,
+        wl_output::Transform::_270 => Transform::Rotate90,
+        _ => Transform::Normal,
     }
 }
 

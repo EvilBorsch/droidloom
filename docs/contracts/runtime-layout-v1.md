@@ -47,12 +47,19 @@ scans are never lifecycle authority.
 Host hotplug uevents can reach Android even with synthetic sysfs. The sealed
 `/dev/input` mount prevents ueventd from recreating physical keyboard/mouse nodes
 that would bypass Wayland focus and duplicate forwarded input. The synthetic
-Host Keyboard and targeted input protocol do not use evdev nodes.
+Host Keyboard and targeted input protocol do not use evdev nodes. Game
+controllers are the one evdev input Android reads: the presenter opens each
+controller node with the session's access and passes the descriptor over the
+input socket, so none appears under `/dev/input`. Their input reaches only the
+task holding the host's keyboard focus.
 
 The Droidloom system-server policy is a paired file override:
 `/system/framework/services.jar` supplies the Java `WindowManagerPolicy` adapter,
 and `/system/lib64/libinputflinger.so` includes its in-process Rust engine alongside
 the existing Droidloom native input integration.
+`/system/lib64/libgui.so` is overlaid with SurfaceFlinger: frame lanes
+change both ends, and every app process loads the overlay. Its classes keep the
+platform's layout.
 Both replace existing regular partition files through the normal override
 mechanism. No new file is created in the immutable system image.
 Each base odex records the checksums of the jars loaded before it, so ART would
@@ -428,13 +435,8 @@ releases the cgroup. Repeating teardown must be safe.
 
 `running` means the namespace owner is alive. Android readiness additionally
 requires `sys.boot_completed=1`, `sys.droidloom.framework_ready=1`, the native
-framework RPC endpoint, the task-control socket, and Android user 0 in
-`RUNNING_UNLOCKED` (`cmd activity get-started-user-state 0`, asked only once
-the others hold). Android sets `sys.boot_completed` before it unlocks its
-users, and user 0, which has the Droidloom credential, unlocks when the
-framework has verified it; until then PackageManager resolves direct-boot-aware components
-alone, so Settings would open and Files (DocumentsUI) would fail with
-`START_CLASS_NOT_FOUND`. Public `droidloomctl start`
+framework RPC endpoint, the task-control socket and, for up to 20 seconds, the
+unlocked Android user (`sys.droidloom.credential=verified`). Public `droidloomctl start`
 and `restart` wait for readiness; `--no-wait` and internal `--cell` orchestration
 retain service/cell-only startup. `droidloomctl wait` observes readiness without
 starting or restarting the cell. `status` reports the current observed stage.
@@ -482,4 +484,11 @@ big-endian u64 generations; connection always emits an initial generation.
 Only the authorized cell owner receives a descriptor. Healthy subscriptions
 block on events; reconnects resnapshot. Framework ABI 1 binds services,
 InputFlinger, the daemon and catalog. Notification ABI 3 binds SystemUI and
-presenter and requires a snapshot before accepting versioned deltas.
+presenter and requires a snapshot before accepting versioned deltas. Media ABI 1
+binds SystemUI and presenter over host channel 6, `%t/droidloom/media.sock`
+bound at `/dev/socket/droidloom-framework-host/media`: big-endian u32-framed
+JSON, whole player records up to 1 MiB with artwork only when metadata
+changed, and removals by player ID. The presenter answers with commands by
+player ID and drops every player when the connection ends. Web links for the
+host's browser use host channel 7, `%t/droidloom/links.sock`: one connection from
+SystemUI per link, UTF-8 until its end, `http` and `https` only.

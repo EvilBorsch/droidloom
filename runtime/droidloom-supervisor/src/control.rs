@@ -53,6 +53,8 @@ mod host_lock;
 
 #[path = "fprintd_relay.rs"]
 mod fprintd_relay;
+#[path = "power_relay.rs"]
+mod power_relay;
 
 #[path = "credential_prompt.rs"]
 mod credential_prompt;
@@ -60,11 +62,14 @@ mod credential_prompt;
 #[path = "ui_mode.rs"]
 mod ui_mode;
 
+#[path = "android_doze.rs"]
+mod android_doze;
+
 #[path = "battery_usage_job.rs"]
 mod battery_usage_job;
 
-#[path = "android_doze.rs"]
-mod android_doze;
+#[path = "cpu_floor.rs"]
+mod cpu_floor;
 
 #[path = "games_driver.rs"]
 mod games_driver;
@@ -85,6 +90,10 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const ANDROID_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a booted Android may still unlock its user before it counts as
+/// ready. One with a credential Droidloom did not set stays locked for good.
+const USER_UNLOCK_TIMEOUT: Duration = Duration::from_secs(20);
+const USER_LOCKED: &str = "Android boot completed; waiting for Android to unlock its user";
 const MIN_ICON_SIZE: u32 = 16;
 const MAX_ICON_SIZE: u32 = 512;
 const MAX_APPLICATIONS: usize = 1024;
@@ -164,6 +173,9 @@ pub enum ControlRequest {
         /// Initial Android task extent as WIDTHxHEIGHT pixels; restarts this app.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolution: Option<String>,
+        /// A link to open in the package, in place of its launcher activity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
         /// Android user identifier.
         user: u32,
     },
@@ -183,6 +195,42 @@ pub enum ControlRequest {
     },
     /// Report cheap runtime figures without spawning anything in the cell.
     Stats,
+    /// Give one package's threads the CPU floor Denial asks for the window
+    /// they draw.
+    CpuFloor {
+        /// Android package name.
+        package: String,
+        /// Android user identifier.
+        user: u32,
+        /// Linux utilization floor, 0 to 1024; zero for none.
+        utilization: u32,
+    },
+    /// Name one package's busy threads, and hand over cycle counters of
+    /// those the caller does not hold yet, for Denial to count a game's
+    /// frames by. The counters follow the JSON response as descriptors.
+    ContentCounters {
+        /// Android package name.
+        package: String,
+        /// Android user identifier.
+        user: u32,
+        /// Threads whose counters the caller already holds.
+        #[serde(default)]
+        known: Vec<u32>,
+    },
+    /// Give threads that `content_counters` named the CPU floor and ceiling
+    /// Denial asks for each, or, with `clear`, take every one back.
+    ThreadFloors {
+        /// Android package name.
+        package: String,
+        /// Android user identifier.
+        user: u32,
+        /// (thread, Linux utilization floor and ceiling, 0 to 1024).
+        #[serde(default)]
+        floors: Vec<(u32, u32, u32)>,
+        /// Take every thread floor back first.
+        #[serde(default)]
+        clear: bool,
+    },
     /// Read one installed package's version and storage.
     ApplicationDetails {
         /// Android package name.
@@ -254,6 +302,9 @@ pub struct AndroidApplication {
     pub component: String,
     /// Stable version/resource identity used to cache its rendered icon.
     pub icon_key: String,
+    /// The URI schemes of links it opens, as Android declares them.
+    #[serde(default)]
+    pub schemes: Vec<String>,
 }
 
 /// What `ApplicationAction` does to a package.
@@ -358,6 +409,17 @@ pub struct ApplicationDetails {
     pub cache_bytes: u64,
 }
 
+/// A package's busy threads, as the host numbers them, and the cycle
+/// counters a `content_counters` response hands over: for each thread, how
+/// many descriptors follow, in this order.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContentThreads {
+    /// The busy threads, busiest first.
+    pub busy: Vec<u32>,
+    /// (thread, descriptors that follow for it).
+    pub counters: Vec<(u32, u32)>,
+}
+
 /// One bounded control response.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,6 +451,10 @@ pub struct ControlResponse {
     /// Runtime figures, when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<CellStats>,
+    /// A package's busy threads and the counters that follow, when
+    /// requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<ContentThreads>,
     /// One package's details, when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application: Option<ApplicationDetails>,
@@ -398,6 +464,32 @@ pub struct ControlResponse {
     /// The OpenGL driver games start with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub games_driver: Option<GlDriver>,
+}
+
+impl ControlResponse {
+    /// A successful response; a cell runs when its owner has a PID.
+    fn new(host_pid: Option<u32>, message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            state: if host_pid.is_some() {
+                CellState::Running
+            } else {
+                CellState::Stopped
+            },
+            message: message.into(),
+            host_pid,
+            launch: None,
+            applications: None,
+            application_icon: None,
+            application_icons: None,
+            diagnostics: None,
+            stats: None,
+            content: None,
+            application: None,
+            display: None,
+            games_driver: None,
+        }
+    }
 }
 
 /// Daemon filesystem and executable configuration.
@@ -441,12 +533,16 @@ struct ActiveCell {
     /// Tells Android's keyguard whether the host session is locked.
     _host_lock: Option<host_lock::Watch>,
     _fprintd_relay: Option<host_lock::Watch>,
+    /// Gives the floors of Android's power HAL with Denial's.
+    _power_relay: Option<host_lock::Watch>,
     /// Answers Android's credential prompts with the host's screen lock.
     _credential_prompts: Option<host_lock::Watch>,
-    /// Выключает ежечасный сбор истории батареи «Настроек» Android.
-    _battery_usage_job: Option<host_lock::Watch>,
+    /// Answers log requests while the daemon waits for Android.
+    _diagnostics: Option<host_lock::Watch>,
     /// Выключает Doze Android: питанием управляет хост.
     _android_doze: Option<host_lock::Watch>,
+    /// Выключает ежечасный сбор истории батареи «Настроек» Android.
+    _battery_usage_job: Option<host_lock::Watch>,
 }
 impl ActiveCell {
     fn ready_init(&self, progress: &Reporter) -> Result<u32, ControlError> {
@@ -464,7 +560,27 @@ struct Daemon {
     active: Option<ActiveCell>,
     last_exit: Option<String>,
     progress: Reporter,
+    /// CPU floors by package and Android user.
+    floors: std::collections::HashMap<(String, u32), PackageFloors>,
 }
+
+/// What droidloomd knows of one package's game threads. Their floors are in
+/// `cpu_floor`'s table, with the package floor and the power HAL's.
+#[derive(Default)]
+struct PackageFloors {
+    /// Threads with a floor of their own from Denial.
+    threads: std::collections::HashSet<u32>,
+    /// The threads `content_counters` named busy last: the only ones that
+    /// take a thread floor.
+    busy: std::collections::HashSet<u32>,
+    /// Each thread's runtime when `content_counters` last looked.
+    runtimes: Option<(Instant, std::collections::HashMap<u32, u64>)>,
+}
+
+/// A thread busy for this share of the time gets a counter.
+const CONTENT_BUSY: f64 = 0.03;
+/// Threads counted at most for one package.
+const CONTENT_THREADS: usize = 16;
 
 impl Daemon {
     fn new(config: DaemonConfig) -> Self {
@@ -473,6 +589,7 @@ impl Daemon {
             active: None,
             last_exit: None,
             progress: Reporter::default(),
+            floors: std::collections::HashMap::new(),
         }
     }
 
@@ -539,6 +656,7 @@ impl Daemon {
                 package,
                 component,
                 resolution,
+                uri,
                 user,
             } => self.launch(
                 peer_uid,
@@ -546,6 +664,7 @@ impl Daemon {
                 &package,
                 component.as_deref(),
                 resolution.as_deref(),
+                uri.as_deref(),
                 user,
             ),
             ControlRequest::ListApplications { user } => self.list_applications(peer_uid, user),
@@ -560,6 +679,20 @@ impl Daemon {
             ControlRequest::GamesDriver => self.games_driver(peer_uid),
             ControlRequest::SetGamesDriver { driver } => self.set_games_driver(peer_uid, driver),
             ControlRequest::Stats => self.stats(peer_uid),
+            ControlRequest::CpuFloor {
+                package,
+                user,
+                utilization,
+            } => self.cpu_floor(peer_uid, &package, user, utilization),
+            ControlRequest::ContentCounters { .. } => Err(ControlError::Invalid(
+                "content counters require descriptor transport".into(),
+            )),
+            ControlRequest::ThreadFloors {
+                package,
+                user,
+                floors,
+                clear,
+            } => self.thread_floors(peer_uid, &package, user, &floors, clear),
             ControlRequest::ApplicationDetails { package, user } => {
                 self.application_details(peer_uid, &package, user)
             }
@@ -588,7 +721,7 @@ impl Daemon {
         recover_development_cell(&spec).map_err(development_error)?;
         let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
             .map_err(development_error)?;
-        let pid = cell.host_pid();
+        let diagnostics = diagnostics::serve(&spec, cell.host_pid(), &self.config.socket);
         self.active = Some(ActiveCell {
             spec_path: spec_path.to_owned(),
             spec: spec.clone(),
@@ -598,26 +731,14 @@ impl Daemon {
             _media: media_scan::start(&spec, spec_path, &self.config.supervisor),
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
+            _power_relay: power_relay::start(&spec),
             _credential_prompts: credential_prompt::start(&spec),
-            _battery_usage_job: battery_usage_job::start(&spec),
+            _diagnostics: diagnostics,
             _android_doze: android_doze::start(&spec),
+            _battery_usage_job: battery_usage_job::start(&spec),
         });
         self.last_exit = None;
-        Ok(ControlResponse {
-            ok: true,
-            state: CellState::Running,
-            message: format!("started cell {}", spec.id()),
-            host_pid: Some(pid),
-            launch: None,
-            applications: None,
-            application_icon: None,
-            application_icons: None,
-            diagnostics: None,
-            stats: None,
-            application: None,
-            display: None,
-            games_driver: None,
-        })
+        Ok(self.success(format!("started cell {}", spec.id())))
     }
 
     fn stop(&mut self, peer_uid: u32) -> Result<ControlResponse, ControlError> {
@@ -719,7 +840,11 @@ impl Daemon {
         // whole storage gets every CPU.
         let mut command = droidloom_cpu_placement::command(&self.config.supervisor);
         command
-            .arg(if restore { "storage-restore" } else { "storage-backup" })
+            .arg(if restore {
+                "storage-restore"
+            } else {
+                "storage-backup"
+            })
             .arg("--spec")
             .arg(spec_path)
             .stderr(Stdio::inherit())
@@ -795,6 +920,7 @@ impl Daemon {
         package: &str,
         component: Option<&str>,
         resolution: Option<&str>,
+        uri: Option<&str>,
         user: u32,
     ) -> Result<ControlResponse, ControlError> {
         validate_package(package)?;
@@ -812,6 +938,9 @@ impl Daemon {
                 )));
             }
         }
+        if let Some(uri) = uri {
+            validate_link(uri)?;
+        }
         validate_android_user(user)?;
         let active = self.require_active_cell(peer_uid, Some(spec_path))?;
         let started = Instant::now();
@@ -824,6 +953,7 @@ impl Daemon {
             package,
             component,
             resolution,
+            uri,
             user,
             &self.progress,
         )?;
@@ -842,6 +972,7 @@ impl Daemon {
             application_icons: None,
             diagnostics: None,
             stats: None,
+            content: None,
             application: None,
             display: None,
             games_driver: None,
@@ -878,6 +1009,7 @@ impl Daemon {
             application_icons: None,
             diagnostics: None,
             stats: None,
+            content: None,
             application: None,
             display: None,
             games_driver: None,
@@ -953,6 +1085,7 @@ impl Daemon {
             application_icons: None,
             diagnostics: None,
             stats: None,
+            content: None,
             application: None,
             display: None,
             games_driver: None,
@@ -1021,6 +1154,172 @@ impl Daemon {
         let mut response = self.success(format!("cell {} is running", active.spec.id()));
         response.stats = Some(cell_stats(active.cell.host_pid(), init, active.started));
         Ok(response)
+    }
+
+    fn floor_init(&self, peer_uid: u32) -> Result<u32, ControlError> {
+        let active = self.require_active_cell(peer_uid, None)?;
+        match active.ready_init.get() {
+            Some(pid) => Some(pid),
+            None => android_init_pid(&active.spec)?,
+        }
+        .ok_or_else(|| ControlError::Invalid("Android is not running".into()))
+    }
+
+    fn cpu_floor(
+        &mut self,
+        peer_uid: u32,
+        package: &str,
+        user: u32,
+        utilization: u32,
+    ) -> Result<ControlResponse, ControlError> {
+        validate_package(package)?;
+        validate_android_user(user)?;
+        if utilization > cpu_floor::UTIL_MAX {
+            return Err(ControlError::Invalid("utilization exceeds 1024".into()));
+        }
+        let init = self.floor_init(peer_uid)?;
+        let tids = cpu_floor::package_threads(init, package, user)
+            .map_err(|source| io_error("find a package's threads", source))?;
+        let mut threads = 0;
+        for tid in tids {
+            // A thread that exited meanwhile, or a realtime one, keeps what
+            // its owner chose.
+            if cpu_floor::ask(tid, cpu_floor::Asker::Package, utilization).unwrap_or(false) {
+                threads += 1;
+            }
+        }
+        Ok(self.success(format!(
+            "{package}: CPU floor {utilization} on {threads} threads"
+        )))
+    }
+
+    /// Names `package`'s busy threads and opens cycle counters of those
+    /// not in `known`.
+    fn content_counters(
+        &mut self,
+        peer_uid: u32,
+        package: &str,
+        user: u32,
+        known: &[u32],
+    ) -> Result<(ControlResponse, Vec<std::os::fd::OwnedFd>), ControlError> {
+        validate_package(package)?;
+        validate_android_user(user)?;
+        let init = self.floor_init(peer_uid)?;
+        let now = Instant::now();
+        let runtimes: std::collections::HashMap<u32, u64> =
+            cpu_floor::package_threads(init, package, user)
+                .map_err(|source| io_error("find a package's threads", source))?
+                .into_iter()
+                .filter_map(|tid| Some((tid, cpu_floor::runtime(tid)?)))
+                .collect();
+        let floors = self.floors.entry((package.to_owned(), user)).or_default();
+        // Threads seen for the first time may carry a floor their creator
+        // handed down.
+        let new = runtimes.keys().copied().filter(|tid| {
+            floors
+                .runtimes
+                .as_ref()
+                .is_none_or(|(_, before)| !before.contains_key(tid))
+        });
+        let released = cpu_floor::release_unasked(new);
+        if released > 0 {
+            eprintln!("droidloomd: took back {released} inherited CPU floors of {package}");
+        }
+        let mut busy: Vec<(u32, f64)> = Vec::new();
+        if let Some((at, before)) = &floors.runtimes {
+            let span = now.duration_since(*at).as_nanos().max(1) as f64;
+            busy = runtimes
+                .iter()
+                .filter_map(|(tid, ran)| {
+                    let share = ran.saturating_sub(*before.get(tid)?) as f64 / span;
+                    (share >= CONTENT_BUSY).then_some((*tid, share))
+                })
+                .collect();
+            busy.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            busy.truncate(CONTENT_THREADS);
+        }
+        floors.runtimes = Some((now, runtimes));
+        floors.busy = busy.iter().map(|(tid, _)| *tid).collect();
+        // A thread no longer busy gives its own floor back.
+        let busy_now = &floors.busy;
+        floors.threads.retain(|tid| {
+            let keep = busy_now.contains(tid);
+            if !keep {
+                let _ = cpu_floor::ask(*tid, cpu_floor::Asker::Content, 0);
+            }
+            keep
+        });
+        let pmus = cpu_floor::core_pmus();
+        let mut content = ContentThreads::default();
+        let mut descriptors = Vec::new();
+        for (tid, _) in &busy {
+            content.busy.push(*tid);
+            if known.contains(tid) {
+                continue;
+            }
+            match cpu_floor::cycle_counters(*tid, &pmus) {
+                Ok(counters) => {
+                    content.counters.push((*tid, counters.len() as u32));
+                    descriptors.extend(counters);
+                }
+                Err(error) => {
+                    eprintln!("droidloomd: no cycle counter for {package} thread {tid}: {error}");
+                }
+            }
+        }
+        let mut response = self.success(format!(
+            "{package}: {} busy threads, {} new counters",
+            content.busy.len(),
+            descriptors.len()
+        ));
+        response.content = Some(content);
+        Ok((response, descriptors))
+    }
+
+    fn thread_floors(
+        &mut self,
+        peer_uid: u32,
+        package: &str,
+        user: u32,
+        requested: &[(u32, u32, u32)],
+        clear: bool,
+    ) -> Result<ControlResponse, ControlError> {
+        validate_package(package)?;
+        validate_android_user(user)?;
+        self.require_active_cell(peer_uid, None)?;
+        if requested
+            .iter()
+            .any(|(_, floor, ceiling)| *floor.max(ceiling) > cpu_floor::UTIL_MAX)
+        {
+            return Err(ControlError::Invalid("utilization exceeds 1024".into()));
+        }
+        let floors = self.floors.entry((package.to_owned(), user)).or_default();
+        let mut applied = 0;
+        if clear {
+            for tid in std::mem::take(&mut floors.threads) {
+                let _ = cpu_floor::ask(tid, cpu_floor::Asker::Content, 0);
+            }
+            floors.busy.clear();
+            floors.runtimes = None;
+        }
+        for &(tid, floor, ceiling) in requested {
+            // Only threads droidloomd named for this package take a floor;
+            // one that has a floor may always change it.
+            if !floors.busy.contains(&tid) && !floors.threads.contains(&tid) {
+                continue;
+            }
+            if floor == 0 {
+                floors.threads.remove(&tid);
+            } else {
+                floors.threads.insert(tid);
+            }
+            if cpu_floor::ask_clamps(tid, cpu_floor::Asker::Content, floor, ceiling)
+                .unwrap_or(false)
+            {
+                applied += 1;
+            }
+        }
+        Ok(self.success(format!("{package}: {applied} thread floors")))
     }
 
     fn application_details(
@@ -1103,12 +1402,12 @@ impl Daemon {
             .expect("density configuration ensured an active cell");
         let init_pid = active.ready_init(&self.progress)?;
         self.progress
-            .report("Android is ready. Applying display density (up to 120 seconds)...");
+            .report("Android is ready. Resetting its font scale (up to 120 seconds)...");
         set_dpi_in_cell(init_pid, dpi, &self.progress)?;
         Ok(ControlResponse {
             ok: true,
             state: CellState::Running,
-            message: format!("set persistent Android display density to {dpi} dpi"),
+            message: "reset Android's font scale".to_owned(),
             host_pid: Some(active.cell.host_pid()),
             launch: None,
             applications: None,
@@ -1116,6 +1415,7 @@ impl Daemon {
             application_icons: None,
             diagnostics: None,
             stats: None,
+            content: None,
             application: None,
             display: None,
             games_driver: None,
@@ -1200,49 +1500,21 @@ impl Daemon {
         crashes: bool,
     ) -> Result<ControlResponse, ControlError> {
         let active = self.require_active_cell(peer_uid, None)?;
-        if let Some(package) = package {
-            validate_package(package)?;
-        }
-        validate_android_user(user)?;
-        if !(1..=2000).contains(&lines) {
-            return Err(ControlError::Invalid(
-                "log line count must be between 1 and 2000".into(),
-            ));
-        }
-        // Diagnostics must remain available during a failed/incomplete boot.
-        let pid = android_init_pid(&active.spec)?.ok_or_else(|| {
-            ControlError::Invalid("Android init is not available for diagnostics".into())
-        })?;
-        let report = diagnostics::collect(pid, package, user, lines, crashes)?;
-        let mut response = self.success(if crashes {
-            "Android crash report"
-        } else {
-            "Android logs"
-        });
-        response.diagnostics = Some(report);
-        Ok(response)
+        diagnostics::respond(
+            &active.spec,
+            active.cell.host_pid(),
+            package,
+            user,
+            lines,
+            crashes,
+        )
     }
 
     fn success(&self, message: impl Into<String>) -> ControlResponse {
-        ControlResponse {
-            ok: true,
-            state: if self.active.is_some() {
-                CellState::Running
-            } else {
-                CellState::Stopped
-            },
-            message: message.into(),
-            host_pid: self.active.as_ref().map(|active| active.cell.host_pid()),
-            launch: None,
-            applications: None,
-            application_icon: None,
-            application_icons: None,
-            diagnostics: None,
-            stats: None,
-            application: None,
-            display: None,
-            games_driver: None,
-        }
+        ControlResponse::new(
+            self.active.as_ref().map(|active| active.cell.host_pid()),
+            message,
+        )
     }
 
     fn failure(&self, message: impl Into<String>) -> ControlResponse {
@@ -1299,11 +1571,25 @@ fn run_loop(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let mut delegated = None;
+                let mut counted = None;
                 let response = match receive_request(&mut stream) {
                     Ok((peer_uid, request, file, streaming)) => {
                         daemon.progress =
                             Reporter::new(&stream, streaming)?.with_shutdown(shutdown)?;
-                        if matches!(request, ControlRequest::WatchApplications) {
+                        if let ControlRequest::ContentCounters {
+                            package,
+                            user,
+                            known,
+                        } = &request
+                        {
+                            match daemon.content_counters(peer_uid, package, *user, known) {
+                                Ok((response, counters)) => {
+                                    counted = Some(counters);
+                                    response
+                                }
+                                Err(error) => daemon.failure(error.to_string()),
+                            }
+                        } else if matches!(request, ControlRequest::WatchApplications) {
                             match daemon.watch_applications(peer_uid) {
                                 Ok(events) => {
                                     delegated =
@@ -1321,6 +1607,8 @@ fn run_loop(
                 // Closing a diagnostic client must not tear down Android.
                 let delivered = if let Some(file) = delegated {
                     apk::send_file(&stream, 1, &file)
+                } else if let Some(counters) = counted {
+                    send_response_with(&mut stream, &response, &counters)
                 } else {
                     send_response(&mut stream, &response)
                 };
@@ -1358,19 +1646,21 @@ pub fn request_with_progress(
     progress::request(socket, request, None, Some(report))
 }
 
-/// Whether a request failed because no daemon listens on its socket: the
-/// socket is missing, or a daemon that died left it behind.
+/// Whether a request failed because Droidloom is stopped: no daemon answers,
+/// or it has no Android yet.
 #[must_use]
-pub fn daemon_absent(error: &ControlError) -> bool {
-    matches!(
-        error,
-        ControlError::Io { context, source }
-            if context == progress::CONNECT
+pub fn found_stopped(answer: &Result<ControlResponse, ControlError>) -> bool {
+    match answer {
+        Ok(response) => !response.ok && response.state == CellState::Stopped,
+        Err(ControlError::Io { context, source }) => {
+            context == progress::CONNECT
                 && matches!(
                     source.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 )
-    )
+        }
+        Err(_) => false,
+    }
 }
 
 /// Install a standalone APK opened with the calling user's permissions.
@@ -1380,21 +1670,6 @@ pub fn daemon_absent(error: &ControlError) -> bool {
 /// returned in the control response.
 pub fn install_apk(socket: &Path, path: &Path, user: u32) -> Result<ControlResponse, ControlError> {
     install_apk_reporting(socket, path, user, None)
-}
-
-/// Refuse `path` unless it is a standalone APK the caller can read, as an
-/// install would, before anything is started for it.
-///
-/// # Errors
-/// Returns the failure to open the file, or that it is no APK.
-pub fn validate_apk(path: &Path) -> Result<(), ControlError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|source| io_error(&format!("open APK {}", path.display()), source))?;
-    apk::validate(&file).map(drop)
 }
 
 /// Install an APK with boot and installation progress and a bounded wait.
@@ -1526,6 +1801,58 @@ fn receive_request(
     Ok((peer_uid, request, file, streaming))
 }
 
+/// A response whose first bytes carry `descriptors` (SCM_RIGHTS).
+fn send_response_with(
+    stream: &mut UnixStream,
+    response: &ControlResponse,
+    descriptors: &[std::os::fd::OwnedFd],
+) -> Result<(), ControlError> {
+    if descriptors.is_empty() {
+        return send_response(stream, response);
+    }
+    let mut encoded = serde_json::to_vec(response)?;
+    encoded.push(b'\n');
+    let fds: Vec<libc::c_int> = descriptors.iter().map(AsRawFd::as_raw_fd).collect();
+    let payload = std::mem::size_of_val(fds.as_slice()) as u32;
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(payload) } as usize;
+    // u64 words keep the control buffer aligned for cmsghdr.
+    let mut control = vec![0u64; space.div_ceil(8)];
+    // SAFETY: zero is a valid initial representation for msghdr.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    let mut vector = libc::iovec {
+        iov_base: encoded.as_mut_ptr().cast(),
+        iov_len: encoded.len(),
+    };
+    message.msg_iov = &raw mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = space;
+    // SAFETY: the control buffer is aligned and CMSG_SPACE(payload) long;
+    // every referenced object outlives the synchronous sendmsg.
+    let sent = unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(payload) as usize;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr(),
+            libc::CMSG_DATA(header).cast::<libc::c_int>(),
+            fds.len(),
+        );
+        libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL)
+    };
+    if sent < 0 {
+        return Err(io_error(
+            "send content counters",
+            io::Error::last_os_error(),
+        ));
+    }
+    stream
+        .write_all(&encoded[sent as usize..])
+        .map_err(|source| io_error("send lifecycle response", source))
+}
+
 fn send_response(stream: &mut UnixStream, response: &ControlResponse) -> Result<(), ControlError> {
     let mut encoded = serde_json::to_vec(response)?;
     encoded.push(b'\n');
@@ -1639,6 +1966,42 @@ fn validate_package(package: &str) -> Result<(), ControlError> {
     }
 }
 
+/// An app's own link (`tg://resolve?domain=x`). Web addresses go to a browser,
+/// and nothing else names host or app files to Android.
+fn validate_link(uri: &str) -> Result<(), ControlError> {
+    let scheme = uri.split_once(':').map_or("", |(scheme, _)| scheme);
+    if uri.len() <= 8192 && link_scheme(scheme) && !uri.contains(char::is_control) {
+        Ok(())
+    } else {
+        Err(ControlError::Invalid("not an app link".into()))
+    }
+}
+
+/// Whether the host may hand links of this URI scheme to an Android app.
+#[must_use]
+pub fn link_scheme(scheme: &str) -> bool {
+    const BROWSER: [&str; 12] = [
+        "about",
+        "android-app",
+        "android.resource",
+        "blob",
+        "content",
+        "data",
+        "file",
+        "ftp",
+        "http",
+        "https",
+        "intent",
+        "javascript",
+    ];
+    scheme.len() <= 64
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b))
+        && !BROWSER.contains(&scheme)
+}
+
 fn validate_component(component: &str) -> Result<(), ControlError> {
     if component.len() <= 511
         && component
@@ -1725,6 +2088,7 @@ fn wait_for_android_init(
     owner: u32,
     progress: &Reporter,
 ) -> Result<u32, ControlError> {
+    let mut locked_since = None;
     wait_for_boot(
         ANDROID_READY_TIMEOUT,
         Duration::from_millis(100),
@@ -1737,10 +2101,17 @@ fn wait_for_android_init(
                     "Android stopped before it was ready.\n{LOG_HINT}"
                 )));
             }
-            android_boot_snapshot(spec)
+            let (pid, phase) = android_boot_snapshot(spec)?;
+            let given_up = phase.as_deref() == Some(USER_LOCKED)
+                && locked_since.get_or_insert_with(Instant::now).elapsed() >= USER_UNLOCK_TIMEOUT;
+            Ok((pid, phase.filter(|_| !given_up)))
         },
         |message| progress.report(message),
     )
+    .map_err(|error| match crate::host_storage::shortage(&spec.data_dir) {
+        Some(shortage) => ControlError::Invalid(format!("{shortage}.\n{error}")),
+        None => error,
+    })
 }
 
 /// Whether the cell's owner has exited. The daemon reaps it only between
@@ -1798,93 +2169,20 @@ fn android_boot_snapshot(spec: &CellSpec) -> Result<(Option<u32>, Option<String>
     let control_ready =
         fs::symlink_metadata(task_control).is_ok_and(|metadata| metadata.file_type().is_socket());
     let properties = android_properties(pid)?;
-    let phase = readiness_phase(
-        properties.as_deref(),
-        launcher.exists(),
-        control_ready,
-        || android_user_state(pid),
-    )?;
-    Ok((Some(pid), phase))
-}
-
-/// The first readiness gate Android has not passed yet; `None` once it passed
-/// them all. User 0's state comes last, as it costs one more process in the
-/// cell: only the moments between `sys.boot_completed` and the unlock, and
-/// `status`, ask for it.
-fn readiness_phase(
-    properties: Option<&[u8]>,
-    launcher: bool,
-    task_control: bool,
-    user_state: impl FnOnce() -> Result<Option<Vec<u8>>, ControlError>,
-) -> Result<Option<String>, ControlError> {
-    let Some(properties) = properties else {
-        return Ok(Some(
-            "waiting for Android's property service to respond".into(),
-        ));
-    };
-    if let Some(phase) = android_boot_phase(properties, launcher, task_control) {
-        return Ok(Some(phase));
-    }
-    Ok(android_user_phase(user_state()?.as_deref()))
-}
-
-/// Android sets `sys.boot_completed` before it unlocks its users, and
-/// Droidloom's user 0 has a credential that the framework verifies only once
-/// the user reached its locked boot and the lifecycle daemon gave the
-/// password. Until then `PackageManager` resolves direct-boot-aware components
-/// alone: Settings opens, Files (`DocumentsUI`) is "not found". Apps run as
-/// usual once `ActivityManager` has user 0 in `RUNNING_UNLOCKED`, the state in
-/// which it sends `ACTION_USER_UNLOCKED`.
-fn android_user_phase(state: Option<&[u8]>) -> Option<String> {
-    let state = state.map(String::from_utf8_lossy);
-    match state.as_deref().map(str::trim) {
-        Some("RUNNING_UNLOCKED") => None,
-        state => Some(format!(
-            "Android boot completed; waiting for Android user 0 to unlock ({})",
-            state
-                .filter(|state| matches!(
-                    *state,
-                    "BOOTING" | "RUNNING_LOCKED" | "RUNNING_UNLOCKING" | "STOPPING" | "SHUTDOWN"
-                ))
-                .unwrap_or("not reported")
-        )),
-    }
-}
-
-/// `ActivityManager`'s state of user 0, as `am get-started-user-state 0`
-/// prints it; `cmd` needs the `DUMP` permission, which root has.
-fn android_user_state(init_pid: u32) -> Result<Option<Vec<u8>>, ControlError> {
-    let pid = init_pid.to_string();
-    let output = droidloom_cpu_placement::command("timeout")
-        .args(["--kill-after=1s", "5s", "nsenter"])
-        .args([
-            "--target",
-            &pid,
-            "--mount",
-            "--uts",
-            "--ipc",
-            "--net",
-            "--pid",
-            "--cgroup",
-            "--root",
-            "--wd",
-            "--env",
-            "--",
-            "/system/bin/cmd",
-            "activity",
-            "get-started-user-state",
-            "0",
-        ])
-        .output()
-        .map_err(|source| io_error("read Android user 0's state", source))?;
-    Ok(output.status.success().then_some(output.stdout))
+    Ok((
+        Some(pid),
+        properties.map_or_else(
+            || Some("waiting for Android's property service to respond".into()),
+            |properties| android_boot_phase(&properties, launcher.exists(), control_ready),
+        ),
+    ))
 }
 
 /// Команда Android от root в ячейке, с выводом; не дольше 10 с.
 fn run_in_cell(init: u32, args: &[&str]) -> Result<String, ControlError> {
-    let mut command = droidloom_cpu_placement::command("/usr/bin/timeout");
+    let mut command = droidloom_cpu_placement::command("timeout");
     command
-        .args(["--kill-after=1s", "10s", "/usr/bin/nsenter", "--target"])
+        .args(["--kill-after=1s", "10s", "nsenter", "--target"])
         .arg(init.to_string())
         .args([
             "--mount", "--uts", "--ipc", "--net", "--pid", "--cgroup", "--root", "--wd", "--env",
@@ -1946,6 +2244,9 @@ fn android_boot_phase(properties: &[u8], launcher: bool, task_control: bool) -> 
         Some("Android boot completed; waiting for Droidloom native framework endpoint".into())
     } else if !task_control {
         Some("Android boot completed; waiting for Droidloom task control".into())
+    } else if property("sys.droidloom.credential") != Some("verified") {
+        // Until then Android finds only the few apps that run before the unlock.
+        Some(USER_LOCKED.into())
     } else {
         None
     }
@@ -2012,9 +2313,9 @@ fn cell_stats(host_pid: u32, init: Option<u32>, started: Instant) -> CellStats {
                 .find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
         }),
         android_version: property("/system/build.prop", "ro.build.version.release"),
-        ready_ms: endpoints.zip(started_s).map(|(ready, started)| {
-            ((ready as f64 - started).max(0.0) * 1000.0) as u64
-        }),
+        ready_ms: endpoints
+            .zip(started_s)
+            .map(|(ready, started)| ((ready as f64 - started).max(0.0) * 1000.0) as u64),
         swap_bytes: number("memory.swap.current"),
         processes: processes.map(|(all, _)| all),
         threads: number("pids.current")
@@ -2197,6 +2498,7 @@ mod tests {
                         application_icons: None,
                         diagnostics: None,
                         stats: None,
+                        content: None,
                         application: None,
                         display: None,
                         games_driver: None,
@@ -2244,6 +2546,7 @@ mod tests {
             package: "org.mozilla.firefox".into(),
             component: Some("org.mozilla.firefox/.App".into()),
             resolution: Some("2560x1440".into()),
+            uri: Some("tg://resolve?domain=x".into()),
             user: 0,
         };
         let encoded = serde_json::to_vec(&request).unwrap();
@@ -2254,9 +2557,55 @@ mod tests {
     }
 
     #[test]
+    fn only_app_links_reach_android() {
+        assert!(validate_link("tg://resolve?domain=x").is_ok());
+        assert!(validate_link("com.example.app:/oauth?code=1").is_ok());
+        for link in [
+            "",
+            "plain",
+            "https://example.com",
+            "file:///etc/passwd",
+            "intent://x#Intent;end",
+            "TG://x",
+            "tg://a\nb",
+        ] {
+            assert!(validate_link(link).is_err(), "{link}");
+        }
+    }
+
+    #[test]
     fn settings_requests_parse() {
         let parse = |text: &str| serde_json::from_str::<ControlRequest>(text).unwrap();
         assert_eq!(parse(r#"{"command":"stats"}"#), ControlRequest::Stats);
+        assert_eq!(
+            parse(
+                r#"{"command":"cpu_floor","package":"com.example.game","user":0,"utilization":512}"#
+            ),
+            ControlRequest::CpuFloor {
+                package: "com.example.game".into(),
+                user: 0,
+                utilization: 512,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"content_counters","package":"com.example.game","user":0}"#),
+            ControlRequest::ContentCounters {
+                package: "com.example.game".into(),
+                user: 0,
+                known: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse(
+                r#"{"command":"thread_floors","package":"com.example.game","user":0,"floors":[[41,384,448]]}"#
+            ),
+            ControlRequest::ThreadFloors {
+                package: "com.example.game".into(),
+                user: 0,
+                floors: vec![(41, 384, 448)],
+                clear: false,
+            }
+        );
         assert_eq!(
             parse(r#"{"command":"application_details","package":"org.example","user":0}"#),
             ControlRequest::ApplicationDetails {
@@ -2371,7 +2720,7 @@ mod tests {
         );
         assert!(
             android_boot_phase(
-                b"[sys.boot_completed]: [1]\n[sys.droidloom.framework_ready]: [1]\n",
+                b"[sys.boot_completed]: [1]\n[sys.droidloom.framework_ready]: [1]\n[sys.droidloom.credential]: [verified]\n",
                 true,
                 true
             )
@@ -2397,76 +2746,16 @@ mod tests {
                 .unwrap()
                 .contains("task control")
         );
-        assert!(android_boot_phase(ready, true, true).is_none());
-    }
-
-    #[test]
-    fn android_is_ready_only_once_user_0_is_unlocked() {
-        let booted = b"[sys.boot_completed]: [1]\n[sys.droidloom.framework_ready]: [1]\n";
-        let state = |text: &'static [u8]| move || Ok(Some(text.to_vec()));
-        // Everything Android reports at sys.boot_completed, while user 0 is
-        // still locked: PackageManager resolves direct-boot-aware components
-        // only, and Files (DocumentsUI) is not one.
-        let locked_states: [&[u8]; 3] = [b"BOOTING\n", b"RUNNING_LOCKED\n", b"RUNNING_UNLOCKING\n"];
-        for locked in locked_states {
-            let phase = readiness_phase(Some(booted), true, true, state(locked))
-                .unwrap()
-                .expect("a locked user is not ready");
-            let state = String::from_utf8_lossy(locked);
-            assert!(phase.contains("waiting for Android user 0 to unlock"));
-            assert!(phase.contains(state.trim()), "{phase}");
-        }
         assert_eq!(
-            readiness_phase(Some(booted), true, true, state(b"RUNNING_UNLOCKED\n")).unwrap(),
-            None
+            android_boot_phase(ready, true, true).as_deref(),
+            Some(USER_LOCKED)
         );
-        // No answer, or one that is not a state, is not readiness either, and
-        // nothing Android printed reaches the person beyond a known state.
-        for unknown in [
-            None,
-            Some(b"User is not started: 0\n".to_vec()),
-            Some(b"RUNNING_UNLOCKED_SOON\n".to_vec()),
-            Some(Vec::new()),
-        ] {
-            let phase = readiness_phase(Some(booted), true, true, move || Ok(unknown))
-                .unwrap()
-                .unwrap();
-            assert!(phase.ends_with("(not reported)"), "{phase}");
-        }
-    }
-
-    #[test]
-    fn user_state_is_asked_only_after_every_other_gate() {
-        let asked = std::cell::Cell::new(0);
-        let state = || {
-            asked.set(asked.get() + 1);
-            Ok(Some(b"RUNNING_UNLOCKED\n".to_vec()))
-        };
-        let booted = b"[sys.boot_completed]: [1]\n[sys.droidloom.framework_ready]: [1]\n";
-        assert!(
-            readiness_phase(None, true, true, state)
-                .unwrap()
-                .unwrap()
-                .contains("property service")
-        );
-        let earlier: [(&[u8], bool, bool); 3] = [
-            (b"", true, true),
-            (booted, false, true),
-            (booted, true, false),
-        ];
-        for (properties, launcher, task_control) in earlier {
-            let phase = readiness_phase(Some(properties), launcher, task_control, state);
-            assert!(phase.unwrap().is_some());
-        }
-        assert_eq!(asked.get(), 0, "entering the cell again costs a process");
-        let phase = readiness_phase(Some(booted), true, true, state);
-        assert_eq!(phase.unwrap(), None);
-        assert_eq!(asked.get(), 1);
-        let error = readiness_phase(Some(booted), true, true, || {
-            Err(ControlError::Invalid("no nsenter".into()))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "no nsenter");
+        let unlocked = [
+            ready.as_slice(),
+            b"[sys.droidloom.credential]: [verified]\n",
+        ]
+        .concat();
+        assert!(android_boot_phase(&unlocked, true, true).is_none());
     }
 
     #[test]
@@ -2538,6 +2827,7 @@ mod tests {
                 package: "org.mozilla.firefox".into(),
                 component: "org.mozilla.firefox/.App".into(),
                 icon_key: "125:42:17301504".into(),
+                schemes: vec!["firefox".into()],
             }])
             .is_ok()
         );
@@ -2594,12 +2884,14 @@ mod tests {
 
         let status = request(&socket, &ControlRequest::Status).unwrap();
         assert!(status.ok);
+        assert!(!found_stopped(&Ok(status.clone())));
         assert_eq!(status.state, CellState::Stopped);
         let apk_path = directory.path().join("app.apk");
         fs::write(&apk_path, b"PK\x03\x04test payload").unwrap();
         let install = install_apk(&socket, &apk_path, 0).unwrap();
         assert!(!install.ok);
         assert!(install.message.contains("not running"));
+        assert!(found_stopped(&Ok(install)));
         // A cancelled report does not stop the daemon, nor start a cold cell.
         let diagnostics = ControlRequest::Diagnostics {
             package: None,
@@ -2626,5 +2918,8 @@ mod tests {
         shutdown.request().unwrap();
         thread.join().unwrap().unwrap();
         assert!(!socket.exists());
+        assert!(found_stopped(&install_apk(&socket, &apk_path, 0)));
+        let missing = directory.path().join("none.apk");
+        assert!(!found_stopped(&install_apk(&socket, &missing, 0)));
     }
 }

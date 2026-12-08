@@ -6,13 +6,60 @@ components, assembles the Android image, and produces matching
 when its Android partitions changed. It uses pinned upstream Android base and toolchain inputs;
 it does not rebuild every upstream Android component from source.
 
+## Build only the Rust programs
+
+A change to a Rust program that runs on the host does not need the Android build.
+Install the [published packages](INSTALL.md), which include the Android image, and
+check out the release `pacman` shows, so that both sides speak the same protocols:
+
+```console
+pacman -Q droidloom-runtime
+git checkout v0.1.0-62
+```
+
+Install the compiler and the libraries the programs link against. On Arch Linux:
+
+```console
+sudo pacman -S --needed rustup gcc pkgconf libpipewire wayland libxkbcommon mesa libdrm
+```
+
+Build the changed program, put it over the installed one and restart Droidloom,
+which closes the open Android apps:
+
+```console
+cargo build --locked --release -p droidloom-wayland
+sudo install -m755 target/release/droidloom-wayland /usr/bin/
+systemctl --user restart droidloom.service
+```
+
+| Cargo package | Programs in `/usr/bin` |
+|---|---|
+| `droidloom-wayland` | `droidloom-wayland` |
+| `droidloom-supervisor` | `droidloomd`, `droidloomctl`, `droidloom-supervisor`: install all three |
+| `droidloom-applications` | `droidloom-applications` |
+| `droidloom-audio` | `droidloom-audio` |
+| `droidloom-gpu-server` | `droidloom-gpu-server` |
+| `droidloom-devices` | `droidloom-devices` |
+| `droidloom-doctor` | `droidloom-doctor` |
+
+`sudo pacman -S droidloom-runtime` puts the published programs back, and so does the
+next update; restart Droidloom afterwards.
+
+Code that runs inside Android needs the full build below: everything in `android/`,
+and the crates the root `Android.bp` names, such as `droidloom-composer`. So do the
+packages themselves. `packaging/arch/PKGBUILD.in` is a template that the package builder
+fills in; `makepkg` cannot run it directly.
+
 ## Shipping with GitHub Actions
 
 `.github/workflows/ship.yml` runs on pushes to `main` or a manual dispatch of
 `main`. It builds the matching x86_64 package pair, cross-builds the aarch64 pair,
-runs the package checks, uploads archives to the `packages` GitHub Release, then
-deploys one pacman database per architecture and `install.sh` to GitHub Pages. There is one job, with no promotion or
-provenance pipeline. Pull requests do not run on this machine.
+runs the package checks and uploads archives to the `packages` GitHub Release. A
+second job, on a GitHub machine, signs the APT and DNF indexes and deploys one
+pacman database per architecture and `install.sh` to GitHub Pages. Last, a new
+version gets its own GitHub Release, `v<version>-<release>`, with the commits
+since the last one as notes and no files, so that watchers hear of it. Pull
+requests do not run on this machine.
 
 Before publishing changed packages, increment `packaging/arch/version.json`'s
 `release` (or update `version` and reset `release` to 1). Published filenames are
@@ -20,7 +67,8 @@ never overwritten. A publication retry accepts existing assets only when their
 bytes match. If a rebuilt package differs, increment the release. Old archives
 stay available for users with cached pacman databases. Each package release also
 includes a matching Git source snapshot; pinned upstream sources and licenses
-are documented in that snapshot. Optional Google apps are not published.
+are documented in that snapshot. Each release also publishes `droidloom-gapps`
+([Google apps in releases](#google-apps-in-releases)).
 
 `droidloom-base` holds the Android partitions that change only with the pinned
 base, Teto or the image policy: `system.img`, `system_ext.img` and
@@ -33,6 +81,24 @@ the same name and version with empty images. When they differ, or no record is
 published, the build packs `droidloom-base` with the release's own version. A
 build records its decision in `base.json` beside the packages.
 
+### Ubuntu, Debian, Fedora and NixOS
+
+`droidloom-package -- ship distros` turns the finished x86_64 pacman packages into
+`.deb` and `.rpm` packages in `dist/distros/<version>`, with the APT and DNF indexes
+beside them. Nothing is compiled again. `droidloom-base` and `droidloom-gapps` are
+converted once and reused while their version stays. It refuses a host program that
+needs a newer glibc than Ubuntu 24.04's. The packages go to the same GitHub
+release; their dependencies on each system are in
+`tools/droidloom-package/src/distros.rs`.
+
+A release also writes the flake of `packaging/nixos` to the `nixos` branch, with the
+addresses and hashes of its own packages.
+
+The workflow's `publish` job signs the indexes on a GitHub machine, with the key in
+the `github-pages` environment (`SIGNING_KEY` and `SIGNING_PASSPHRASE`). APT's goes to
+the GitHub release, DNF's to Pages. Without the key the job leaves both out and
+publishes the rest.
+
 ### Manually controlled local worker
 
 The runner and all its build state live under `/mnt/puck/logix/droidloom`:
@@ -44,8 +110,10 @@ The runner and all its build state live under `/mnt/puck/logix/droidloom`:
 - `cache/host-target/`: host Rust tooling build cache.
 - `cache/cargo-home/`: host Cargo downloads.
 - `sysroot/`: Arch Linux ARM root filesystem the aarch64 host programs link
-  against, with development headers and pkg-config files. `runner start`
-  refuses to arm without it.
+  against, with development headers and pkg-config files. It is a pacman
+  root kept by Denial OS's `denial/tools/alarm-sysroot`: `runner start`
+  brings it to the live Arch Linux ARM repositories and refuses to arm when
+  that fails, and the job does it again before it builds.
 
 The machine needs the usual build prerequisites plus `gh` (authenticated with
 repository administration access for runner registration), `curl`, `tar`,
@@ -91,7 +159,7 @@ cache above, outside checkout cleanup; machine paths stay out of the workflow. D
 The first build needs the full download/compile; later builds reuse the cache.
 For a SurfaceFlinger-only change, reuse a prepared ARM64 workspace with
 `cargo run --locked -j 2 -p droidloom-update -- --jobs 4 framework-build --work .work/arch/build --product droidloom_arm64 --surfaceflinger-only`.
-This selects the native SurfaceFlinger target and its dependencies, without
+This selects the native SurfaceFlinger and `libgui` targets and their dependencies, without
 building system_server, Android images or the complete runtime bundle. It does
 not install or activate the output; verify compatibility and package the changed
 component through the device's normal override/update path before validation.
@@ -110,6 +178,17 @@ installer because Android packages approach its 1 GB site limit. Pacman's
 `CacheServer` fetches the archives from Releases without requesting databases
 there. Packages are currently unsigned; see [INSTALL.md](INSTALL.md) for the
 repository's explicit signing policy.
+
+A full x86_64 build also packs Teto beside the packages:
+`teto-<commit>-android<release>-<build>-x86_64.tar.zst`, the translator, its
+proxies and the ARM64 guest libraries exactly as the image installs them, with
+Teto's LICENSE and NOTICE and a `teto.json` naming the commit and the Android
+base. Its bytes depend only on those files. A build from a
+`--native-bridge-source` checkout packs none. `ship publish` uploads the archive
+to the same release only when that name is not there yet, so a release that
+keeps the pin uploads nothing, and then writes `dist/pages/teto/`: every
+published Teto archive, newest first, and `latest.json`. Teto's README links to
+<https://denialwm.github.io/droidloom/teto/>.
 
 ## Frame-stage timing baselines
 
@@ -415,9 +494,9 @@ the packages by following [INSTALL.md](INSTALL.md).
 
 Normal builds fetch [Teto](https://github.com/denialwm/teto), the Translation
 Engine with Target Optimization, at exact commit
-`917021cf3ecd077eb1581146a79d2265011755b8`, pinned in
+`b58cc4b6143cc4e93f3cf6b62d549616c9c4fcee`, pinned in
 `android/manifest/native-bridge-lock.json`. It includes the memory-reservation,
-FPCR rounding, breakpoint/ptrace and JNI-table isolation fixes. No local
+FPCR rounding, breakpoint/ptrace, JNI-table isolation and store-exclusive fixes. No local
 development checkout is needed for these fixes.
 
 For further Teto development, use a separate Git checkout whose `origin`
@@ -443,10 +522,9 @@ Teto's `droidloom` branch includes `android-mmap-noreserve`,
 enabled by Droidloom's `ro.berberis.flags`.
 It gives private anonymous guest mappings Android's expected
 overcommit behavior without modifying the desktop's global memory policy. Strict
-host overcommit policy still applies. The pin adds branding, licensing documents
-and change notices to the previously validated translator code (3743 host tests
-passed, three skipped; Brawl Stars
-startup confirmed by the user). Pinning source does not publish new packages or
+host overcommit policy still applies. The pin makes a store-exclusive
+fail after another thread's store-exclusive to the same address (3740 host tests
+passed, three skipped). Pinning source does not publish new packages or
 replace existing installed images and local library overrides. Teto derives from
 Digitalis/AOSP Berberis; upstream history and notices remain intact. Existing
 `berberis_*` ABI names, build targets, source paths, and the local
@@ -707,8 +785,10 @@ A stopped service alone does not prove every package compiled successfully.
 
 ## Optional Google apps
 
-`droidloom-gapps` builds an optional add-on from a **locally supplied LiteGapps
-regular lite archive for Android 17/API 37**. The guest architecture comes from
+Releases publish `droidloom-gapps`; users install it with `sh install.sh
+--gapps` or `pacman -S droidloom-gapps` ([installation guide](INSTALL.md#google-apps)).
+This section is for building it. `droidloom-gapps` builds the add-on from a
+**LiteGapps regular lite archive for Android 17/API 37**. The guest architecture comes from
 the APK payload and base build properties, independently of the build host.
 Both raw ext4 developer partitions and the standard desktop EROFS partitions
 are supported. Every selected APK must contain the guest's native ABI or be
@@ -812,10 +892,12 @@ The runtime must include `gapps_dir` support before activation. Install the
 package with pacman only when ready; administrator access is needed to write
 the package-owned directory and update the package database. While Droidloom is
 stopped, add `"gapps_dir": "/usr/lib/droidloom/addons/gapps"` to its root-owned
-cell specification. Package installation alone does not activate Google apps
-on an installation that is already set up. The first setup selects an installed
-add-on by itself while Android has never booted on the storage, so installing
-the package before that setup is all a new installation needs.
+cell specification. The managed package does that itself: setup runs after it
+is installed or upgraded and selects the add-on while Android has never booted
+on the storage, so on a new installation installing the package is all it
+takes. Where Android already booted, setup leaves the storage and its
+configuration alone and says how to start on fresh storage
+([installation guide](INSTALL.md#google-apps)).
 The supervisor verifies root ownership and every base/output hash before boot,
 hashing an image again only after it changed since it last matched
 (`/var/cache/droidloom/gapps-verified.json`).
@@ -846,6 +928,34 @@ delivery or Play Integrity behavior. Validate those on the intended device,
 including repeat boots and package changes, before considering the integration
 ready for use. Google certification and redistribution rights are separate from
 successful image assembly; see [third-party scope](../THIRD_PARTY.md).
+
+### Google apps in releases
+
+Every release publishes `droidloom-gapps` for both architectures beside the
+other packages (`ship gapps` in `.github/workflows/ship.yml`). Its pkgver comes
+from the inputs and its pkgrel is the release of the Android base it was built
+for, `4.9.20260513-49` for base `0.1.0-49`, so a new base upgrades it.
+
+The worker keeps everything in `/mnt/puck/logix/droidloom/gapps`, named to the
+job by `DROIDLOOM_GAPPS`; `runner start` refuses without it:
+
+- `inputs.json`: `version`, the LiteGapps `archive` and its `sha256`, `aapt2`,
+  `apksigner`, and under `architectures` one entry per architecture that gets
+  the package, with its native `play_services_apk` and `play_store_apk` where
+  the archive's are of another architecture. Paths are relative to the folder.
+  Change `version` whenever an input changes.
+- `addons/<architecture>`: the add-on of the last base.
+- `packages/<architecture>`: its package.
+
+A release whose base images match the add-on's manifest reuses it, and its
+package: the one in `packages`, else the published one, else a new one. When
+the base moved, the step builds the add-on again from the inputs against the
+release's base images (from the packed `droidloom-base`, or the published one)
+and packs it, a few minutes. A failure stops the release before anything is
+published.
+
+Phone candidates (`tools/build`) pack the local add-on with the same pkgrel,
+so they match the published package while the base stays.
 
 Play Store also filters its catalog using Android's reported capabilities.
 The vendor product declares touch and distinct multitouch provided by Droidloom's

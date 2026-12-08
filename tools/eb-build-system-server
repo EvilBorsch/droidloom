@@ -105,6 +105,7 @@ export CARGO_TARGET_DIR="$WORK/cargo"
 tools="$CARGO_TARGET_DIR/release"
 lock="$src/android/manifest/m2-sparse-source-lock.json"
 if [[ -d "$WORK/aosp-source" ]]; then
+    "$tools/droidloom-source" reconcile --lock "$lock" --output "$WORK/aosp-source"
     "$tools/droidloom-source" verify-materialized --lock "$lock" --output "$WORK/aosp-source"
 else
     "$tools/droidloom-source" materialize --lock "$lock" --output "$WORK/aosp-source"

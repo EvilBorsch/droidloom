@@ -1,21 +1,23 @@
 # Install Droidloom
 
-This guide covers the preview packages for x86_64 Arch Linux and aarch64 Arch
-Linux ARM. Prebuilt packages for both are in the
-[latest release](https://github.com/denialwm/droidloom/releases/latest). To
+This guide covers the preview packages for Arch Linux, Ubuntu, Debian, Fedora and
+NixOS on x86_64, and for Arch Linux ARM on aarch64. They are all in the
+[packages release](https://github.com/denialwm/droidloom/releases/tag/packages). To
 produce the packages yourself, follow [BUILDING.md](BUILDING.md), then return
 here.
 
 ## 1. Check prerequisites
 
-- An x86_64 machine running Arch Linux, or an aarch64 machine running Arch
-  Linux ARM, with a Wayland desktop.
+- An x86_64 machine running Arch Linux, Ubuntu 24.04, Debian 13, Fedora 44 or
+  NixOS 26.05 (or newer), or an aarch64 machine running Arch Linux ARM.
+- A Wayland desktop. Ubuntu picks an X11 session on some NVIDIA machines: choose
+  the Wayland one from the gear on the login screen.
 - An AMD, Intel or NVIDIA GPU, or on aarch64 a Qualcomm Adreno through the
   kernel's `msm` driver or an Arm Mali through `panthor` or `panfrost`. AMD,
   Intel, Adreno and Mali render natively. NVIDIA, on
   x86_64, renders through [GPU forwarding](gpu-forwarding.md) and needs the
-  proprietary driver with its Vulkan driver (`nvidia-utils`) and the
-  `nvidia-drm` module. With several GPUs, setup picks NVIDIA when there is one;
+  proprietary driver, version 555 or newer, with its Vulkan driver
+  (`nvidia-utils` on Arch) and the `nvidia-drm` module. With several GPUs, setup picks NVIDIA when there is one;
   `droidloomctl gpu` lists them and chooses another.
 - A working systemd user session and administrator access through sudo or polkit.
 - At least 20 GiB free for packages, installed files and Android app data.
@@ -28,24 +30,152 @@ your ordinary user. Do not run `droidloomctl start` or app launches with sudo.
 
 ## 2. Install the packages
 
-Install or update from the published pacman repository:
+On every system but NixOS, install or update with the same script. `--gapps` adds
+Google apps:
 
 ```console
 curl -fLO https://denialwm.github.io/droidloom/install.sh
 less install.sh
-sh install.sh
+sh install.sh --gapps
 ```
 
-The script adds `/etc/pacman.d/droidloom.conf` to pacman's configuration and runs
-`pacman -Syu --needed droidloom-runtime droidloom-image`, with pacman's normal
-confirmation. This performs a full system upgrade to avoid partial Arch upgrades.
+Plain `sh install.sh` installs Droidloom without Google apps. The script adds
+Droidloom's repository to the system's package manager, so Droidloom updates
+with the rest of the system from then on.
+
+### Arch Linux and Arch Linux ARM
+
+The script adds
+`/etc/pacman.d/droidloom.conf` to pacman's configuration and runs `pacman -Syu
+--needed droidloom-runtime droidloom-image` (with `droidloom-gapps` for
+`--gapps`), with pacman's normal confirmation. This performs a full system upgrade to avoid partial Arch upgrades.
 Run the same script again to update, or use your normal `sudo pacman -Syu`.
 The initial repository publishes **unsigned packages over HTTPS**; `SigLevel =
 Never` applies only to `[droidloom]`. Other repositories keep their signing policy.
 Pages serves the package database; GitHub Releases serves the package archives.
 On Arch Linux ARM (aarch64) the same script points pacman at the aarch64
 repository.
-Google apps are not included.
+
+To add the repository by hand instead, put this at the end of `/etc/pacman.conf`,
+then run `sudo pacman -Syu droidloom-runtime droidloom-image`:
+
+```ini
+[droidloom]
+SigLevel = Never
+Server = https://denialwm.github.io/droidloom/$arch
+CacheServer = https://github.com/denialwm/droidloom/releases/download/packages
+```
+
+### Ubuntu, Debian and Fedora
+
+The script adds a signed repository and installs `droidloom-runtime` and
+`droidloom-image` from it with APT or DNF. Updates come with `sudo apt upgrade` or
+`sudo dnf upgrade`. Everything below works as on Arch; where a command names
+pacman, use `apt install`, `apt remove`, `dnf install` or `dnf remove` with the same
+package names.
+
+To add the repository by hand instead, first check that the key's fingerprint is
+`AE41 08FA 5E91 E26B E0EE 331E 0F5B 3AD1 6E02 3091`:
+
+```console
+curl -fLO https://denialwm.github.io/denial/denial-repo-key.asc
+gpg --show-keys --with-fingerprint denial-repo-key.asc
+```
+
+On Ubuntu and Debian:
+
+```console
+sudo install -D -m 644 denial-repo-key.asc /etc/apt/keyrings/droidloom.asc
+sudo tee /etc/apt/sources.list.d/droidloom.sources <<'END'
+Types: deb
+URIs: https://github.com/denialwm/droidloom/releases/download/packages
+Suites: ./
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/droidloom.asc
+END
+sudo apt update
+sudo apt install droidloom-runtime droidloom-image
+```
+
+On Fedora:
+
+```console
+sudo install -D -m 644 denial-repo-key.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
+sudo tee /etc/yum.repos.d/droidloom.repo <<'END'
+[droidloom]
+name=Droidloom
+baseurl=https://denialwm.github.io/droidloom/rpm/$basearch
+enabled=1
+gpgcheck=0
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-droidloom
+END
+sudo dnf install droidloom-runtime droidloom-image
+```
+
+Add `droidloom-gapps` to the last command for Google apps.
+
+### Bazzite, Silverblue and other image-based Fedoras
+
+The same script works here. It layers the Fedora packages on the system with
+`rpm-ostree`, so restart the computer before `droidloomctl start`. From then on
+Droidloom updates with the system. To remove it, with its app launchers:
+
+```console
+droidloomctl stop
+droidloom-applications --remove-managed
+rpm-ostree uninstall droidloom-runtime droidloom-image
+```
+
+Add `droidloom-gapps` to the last command if it is installed.
+
+### NixOS
+
+Droidloom is a flake. Add it to your system's inputs and import its module:
+
+```nix
+{
+  inputs.droidloom.url = "github:denialwm/droidloom/nixos";
+
+  outputs = { nixpkgs, droidloom, ... }: {
+    nixosConfigurations.HOSTNAME = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        droidloom.nixosModules.default
+        {
+          programs.droidloom.enable = true;
+          programs.droidloom.gapps = true; # Google apps; leave out for none
+        }
+      ];
+    };
+  };
+}
+```
+
+`nix flake update droidloom` followed by `nixos-rebuild switch` updates it. The new
+version runs from Droidloom's next start.
+
+### Google apps
+
+`droidloom-gapps` holds Google Services Framework, Play services and Play
+Store, for both architectures, about 500 MiB to download. `sh install.sh
+--gapps` installs it; on an existing installation, `sudo pacman -S
+droidloom-gapps` does the same. Pacman upgrades it with the rest of Droidloom.
+
+Google apps must be there before Android first starts on its storage. On a new
+installation, or one where Android has never started, installing the package
+is all it takes. Where Android already started without them, the package says
+so and leaves that storage alone. To start over with Google apps there:
+
+```console
+droidloomctl stop
+sudo mv /var/lib/droidloom/users/$(id -u)/data /var/lib/droidloom/users/$(id -u)/data-before-gapps
+sudo pacman -S droidloom-gapps
+droidloomctl start
+```
+
+The old storage stays in `data-before-gapps`; `droidloomctl backup` before the
+move keeps a copy of it as an archive too.
 
 `droidloom-base` comes with them as a dependency.
 
@@ -88,10 +218,8 @@ This sudo command performs the same privileged setup described above. First boot
 can take longer while Android initializes its data. `start` and `restart` wait
 for Android readiness before printing `Droidloom is running; Android is ready`.
 They show the observed boot stage: Android init, boot completion (including
-runtime and boot-animation service states when available), Droidloom's input
-and task services, and the unlock of Android's user 0, after which every
-application can open. These are readiness observations, not a percentage
-estimate.
+runtime and boot-animation service states when available), and Droidloom's input
+and task services. These are readiness observations, not a percentage estimate.
 
 Boot readiness has a 120-second deadline. While a command waits, progress is
 repeated every 10 seconds with elapsed time and the remaining request budget.
@@ -121,11 +249,18 @@ its success message explicitly says Android readiness has not been checked.
 If a request times out while an app operation is in progress, it may still finish
 in the background; check its result before retrying.
 
-To start Android automatically with your graphical session, run:
+After that first start, Android starts with your graphical session. To turn that
+off, and to turn it on again:
 
 ```console
+systemctl --user disable droidloom.service
 systemctl --user enable droidloom.service
 ```
+
+Settings on Denial has the same switch. NixOS starts it through the module: there,
+`systemctl --user mask droidloom.service` turns it off. A compositor started without
+a systemd session (`graphical-session.target`), such as plain Hyprland or Sway,
+needs `droidloomctl start` among its startup commands.
 
 While Droidloom is running, an event-driven recovery service watches the Android
 cell owner. If the cell or lifecycle daemon crashes, it starts Android again
@@ -320,12 +455,8 @@ droidloomctl stop
 droidloomctl start
 ```
 
-Startup is manual or on demand: `droidloomctl launch`, which the exported
-desktop entries run, starts a stopped runtime as `droidloomctl start` does,
-waits for Android and then launches. It does not enable the user service, so
-a stopped runtime stays stopped in the next session until something is
-launched. Stopping releases the runtime's resources and closes its Android
-windows.
+Launching an app does not start a stopped runtime.
+Stopping releases the runtime's resources and closes its Android windows.
 
 To upgrade, install the new matching packages with the same `pacman -U`
 command, then run `droidloomctl start`. The transaction stops Droidloom and retains

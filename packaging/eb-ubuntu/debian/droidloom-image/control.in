@@ -19,10 +19,12 @@ Description: Droidloom Android components (vendor image and framework overrides)
 @REBUILT@ it needs. services.jar and the system-server oat files are built from commit
 @REBUILT@ @HOST_COMMIT@
 @REBUILT@ of https://github.com/EvilBorsch/droidloom, which is upstream release
-@REBUILT@ @PKGVER@-@PKGREL@ (commit @COMMIT@) with this change of
+@REBUILT@ @PKGVER@-@PKGREL@ (commit @COMMIT@) with these changes of
 @REBUILT@ behaviour: an Android app whose window covers the whole display, as in
 @REBUILT@ Denial's full-screen layout, runs as a fullscreen task, not in
 @REBUILT@ multi-window mode, so apps such as Telegram show their tablet layout;
-@REBUILT@ windows side by side or floating stay freeform. All other files are
+@REBUILT@ a re-shown task below home moves immediately above home so unfocused
+@REBUILT@ Split View partners resume; and Android's BACKGROUND firewall chain is
+@REBUILT@ disabled so background apps keep their network. All other files are
 @REBUILT@ repacked unchanged from the upstream Arch Linux ARM package
 @REBUILT@ droidloom-image @PKGVER@-@PKGREL@.

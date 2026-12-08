@@ -22,12 +22,10 @@ use serde::Deserialize;
 const DPI: std::ops::RangeInclusive<u32> = 72..=1280;
 /// Wayland fractional scales are in 120ths.
 const SCALE_DENOMINATOR: f64 = 120.0;
-/// The density per unit of scale when nothing is chosen: Android's own 160,
-/// so one dp is one logical pixel of the host, the unit GTK, Qt and Denial's
-/// Flutter shell size their text and controls in, and Android apps match
-/// them at every scale (320 dpi at scale 2). Upstream's 230 matched a stock
-/// Android phone held beside Denial's phone shell; on the OnePlus Pad 3 it
-/// drew Android text 1.35 to 1.65 times the size of GTK's at the same scale.
+/// Плотность на единицу масштаба по умолчанию: эталонные для Android 160 dpi,
+/// чтобы 1 dp равнялся 1 логическому пикселю хоста (как в GTK, Qt и Denial).
+/// При масштабе 2 получается 320 dpi; значения upstream (230) на OnePlus Pad 3
+/// давали шрифт в 1.35–1.65 раза крупнее GTK.
 pub(crate) const DEFAULT_DPI_PER_SCALE: f64 = 160.0;
 
 #[derive(Default, Deserialize, Debug, PartialEq)]

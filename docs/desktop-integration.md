@@ -2,18 +2,10 @@
 
 ## Windows
 
-`droidloomctl start` and `droidloomctl stop` control the complete runtime. Startup
-is manual or on demand. The catalog exports Android launcher activities, labels
-and icons as XDG desktop applications, and the entries stay while Droidloom is
-stopped. `droidloomctl applications` lists the catalog and requires a running
-cell. `droidloomctl launch`, which the entries run, starts a stopped runtime
-first: it does what `droidloomctl start` does (the same setup check, session
-mode, service start, boot notice and readiness wait, without enabling
-`droidloom.service`), then launches. Of several launches made at once, one
-starts the runtime and the others wait for it
-(`$XDG_RUNTIME_DIR/droidloom/launch-start.lock`). An explicit `--socket`,
-`--spec` or `--cell` addresses a daemon that is not the session's, and never
-starts anything.
+`droidloomctl start` and `droidloomctl stop` control the complete runtime. The
+catalog exports Android launcher activities, labels and icons as XDG desktop
+applications. `droidloomctl applications` lists the catalog. Launching an app or
+installing an APK starts a stopped Droidloom first.
 
 The catalog subscribes to framework package/user/locale events. It snapshots on
 connection and changes, fetches missing icons in batches, and blocks while idle.
@@ -64,6 +56,48 @@ encoding for unchanged entries. No extra persistent host daemon or
 compositor extension is needed. Inline replies and custom Android layouts are
 outside the current mapping.
 
+## Suspend
+
+On a computer only Android alarm clocks (`AlarmManager.setAlarmClock`) wake the
+host from suspend. Every other Android alarm waits until the computer is awake.
+Phones and tablets keep Android's own behaviour: they wake with a dark screen and
+suspend again. The host's chassis decides, as `hostnamectl chassis` shows it.
+
+## Links
+
+A web link opened in an Android app goes to the Android app that owns it, as
+Android decides it. Every other web link opens in the Android browser, or, when
+no Android browser is installed, in the host's default browser through the
+desktop portal.
+
+A link with an app's own scheme, such as `tg:` or a sign-in's return address,
+leads from the host back to the Android app. The app's desktop entry names these
+schemes, except those an application of the host already opens. By hand:
+`droidloomctl launch PACKAGE LINK`.
+
+## Media players
+
+Each active Android media session is an MPRIS player on the session bus,
+`org.mpris.MediaPlayer2.droidloom_<package>` with the package's dots as
+underscores; a second session of one app adds `.instance<ID>`. A SystemUI
+listener sends the session's state and metadata to the presenter whenever
+they change: title, artist, album, length, playback status, position and
+the transport actions the app offers. Artwork goes to
+`$XDG_RUNTIME_DIR/droidloom/media/` as JPEG at most 512 px, named afresh
+for each change because clients cache artwork by URL. `DesktopEntry` names
+the app's Droidloom desktop entry, so panels show its icon.
+
+Play, pause, next, previous, seek, set position and raise run through the
+session's own transport controls; `Stop` pauses an app that offers no stop.
+`Position` moves on from the last reported one while playing, and a jump
+emits `Seeked`. A session that never played and has no title is not shown,
+and a player's name goes away with its session and whenever Android
+disconnects. Volume stays with the host output (`Volume` reads 1.0); loop,
+shuffle and track lists are not mapped. While the presenter holds a
+session as a player, the app's media notification for that session is not
+forwarded: the desktop's media controls stand in for it, as Android's own
+media player does. It comes back when the player goes.
+
 ## Apps that check the hardware by name
 
 Some apps check the chip or the GPU driver by name before turning on a
@@ -113,7 +147,8 @@ restart, PID reuse or incomplete setup invalidates the cache.
 
 ## Current limitations
 
-The pacman packages are built for x86_64 and aarch64. Install standalone APKs with `droidloomctl install /path/to/application.apk`.
+The pacman packages are built for x86_64 and aarch64. Open a standalone APK in your file manager to install it, or use
+`droidloomctl install /path/to/application.apk`.
 
 For apps needing explicit activity selection, use
 `droidloomctl launch PACKAGE --component PACKAGE/ACTIVITY`.

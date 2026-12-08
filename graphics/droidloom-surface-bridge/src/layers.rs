@@ -12,14 +12,25 @@ pub const MAX_BUFFERS: usize = 128;
 pub const MAX_IMPORTS: usize = 16;
 /// Stream supports synchronized subsurfaces, alpha, and release sync-files.
 /// Requiring both bits makes older peers select normal composition fallback.
-pub const SUPPORTED: u32 =
-    3 | ASYNC_STAGE | CONFIG_EVENTS | ASYNC_COMMIT | ASYNC_IMPORT | SCENE_BATCH | PLACEMENT_GRID;
+pub const SUPPORTED: u32 = 3
+    | ASYNC_STAGE
+    | CONFIG_EVENTS
+    | ASYNC_COMMIT
+    | ASYNC_IMPORT
+    | SCENE_BATCH
+    | PLACEMENT_GRID
+    | LAYER_DAMAGE
+    | FRAME_LANES;
 /// Bounded chunks; the final chunk and commit share one packet.
 pub const SCENE_BATCH: u32 = 1 << 6;
 /// Maximum layers in one scene chunk; the transport still permits only four FDs.
 pub const MAX_BATCH_LAYERS: usize = 16;
 /// Header, commit fields and sixteen indexed layer records.
-pub const MAX_LAYER_PACKET: usize = 16 + 28 + MAX_BATCH_LAYERS * 76;
+pub const MAX_LAYER_PACKET: usize = 16 + 28 + MAX_BATCH_LAYERS * (DAMAGE_RECORD + 4);
+/// A layer record without damage.
+const RECORD: usize = 72;
+/// A layer record with `LAYER_DAMAGE`: the base read and the damage bounds.
+const DAMAGE_RECORD: usize = RECORD + 24;
 /// `StageAsync` records have no reply; Commit reports the complete scene result.
 pub const ASYNC_STAGE: u32 = 1 << 2;
 /// Subscribe to revisioned configuration updates on the completion socket.
@@ -34,6 +45,23 @@ pub const ASYNC_IMPORT: u32 = 1 << 5;
 /// edge is placeable only where `edge * logical` is a multiple of the physical
 /// size, so senders compose any other scene without asking.
 pub const PLACEMENT_GRID: u32 = 1 << 7;
+/// Layer records may grow by the read their damage is relative to and the
+/// damage bounds (`Layer::damage`); senders choose either size per packet.
+pub const LAYER_DAMAGE: u32 = 1 << 8;
+/// The sender may hand one layer's plain frames to its app: `BindLane` gives
+/// the host the app's end of a frame lane (see [`crate::lane`]), and a record
+/// with `Layer::keep` keeps whatever that layer shows, lane frame or not.
+pub const FRAME_LANES: u32 = 1 << 9;
+/// The host shows buffers in any colour space it is told (`Describe`): wide
+/// gamut, HDR transfer functions and HDR metadata. A buffer layer's `color`
+/// then names its description, 0 for sRGB. Offered only when the compositor
+/// takes parametric colour descriptions.
+pub const COLOR_DESCRIPTIONS: u32 = 1 << 10;
+/// With `COLOR_DESCRIPTIONS`: the host also shows two-plane YCbCr buffers
+/// (NV12, P010) with the matrix and range their description names.
+pub const YCBCR: u32 = 1 << 11;
+/// Colour descriptions one stream holds; a new one under a used ID replaces it.
+pub const MAX_DESCRIPTIONS: u32 = 64;
 
 /// Last published task configuration: capabilities, configure serial, physical
 /// and logical size. Revision also orders changes to visibility and
@@ -121,8 +149,18 @@ pub struct Layer {
     pub alpha: u32,
     /// Proven full opaque coverage of this layer.
     pub opaque: bool,
-    /// Premultiplied ARGB value for a solid layer.
+    /// Premultiplied ARGB value for a solid layer. For a buffer layer with
+    /// `COLOR_DESCRIPTIONS`, the colour description of its pixels, 0 for sRGB.
     pub color: u32,
+    /// What changed since an earlier read of this layer: that read's ticket,
+    /// and left, top, width and height in buffer pixels. `None`: the whole
+    /// buffer, as for any view not showing that read.
+    pub damage: Option<(u64, [u32; 4])>,
+    /// Keep the content this layer shows (`FRAME_LANES`): its app may have
+    /// replaced it on a frame lane since the sender last saw it. The record
+    /// carries no buffer, ticket, fence or damage; the receiver puts what the
+    /// layer shows in their place before validating the scene.
+    pub keep: bool,
 }
 
 impl Layer {
@@ -130,6 +168,7 @@ impl Layer {
     pub fn validate(&self, width: u32, height: u32, buffer: Option<&Buffer>) -> bool {
         let [x, y, w, h] = self.destination;
         if self.id == 0
+            || self.keep
             || x < 0
             || y < 0
             || w <= 0
@@ -152,7 +191,16 @@ impl Layer {
             (buffer.width, buffer.height)
         };
         let [sx, sy, sw, sh] = self.source;
-        self.ticket != 0
+        let damage_fits = self.damage.is_none_or(|(base, [x, y, w, h])| {
+            base != 0
+                && base != self.ticket
+                && w > 0
+                && h > 0
+                && x.checked_add(w).is_some_and(|v| v <= buffer.width)
+                && y.checked_add(h).is_some_and(|v| v <= buffer.height)
+        });
+        damage_fits
+            && self.ticket != 0
             && buffer.id == self.buffer
             && sw > 0
             && sh > 0
@@ -165,9 +213,26 @@ impl Layer {
     }
 }
 
+/// The colour space of a layer's pixels (`COLOR_DESCRIPTIONS`), in the
+/// compositor protocol's units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Description {
+    /// 1 to `MAX_DESCRIPTIONS`.
+    pub id: u32,
+    /// Android's dataspace: standard, transfer and range.
+    pub dataspace: u32,
+    /// SMPTE ST 2086 mastering display: red, green, blue and white x and y in
+    /// millionths, minimum luminance in 0.0001 cd/m², maximum in cd/m².
+    pub mastering: Option<([i32; 8], u32, u32)>,
+    /// CTA-861.3 maximum content and frame-average light levels, in cd/m².
+    pub light: Option<(u32, u32)>,
+}
+
 /// One request. Stage never changes visible state; Commit validates the whole scene.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
+    /// Name a colour space for later layers (`COLOR_DESCRIPTIONS`), no reply.
+    Describe(Description),
     /// Query capabilities and current task configure.
     Config,
     /// Subscribe to configuration events; initial revisioned snapshot is replied
@@ -236,6 +301,21 @@ pub enum Request {
     },
     /// Discard staged metadata without changing visible content.
     Abort,
+    /// Give the host one layer's frame lane (`FRAME_LANES`). Descriptors: the
+    /// host's end of the lane socket, then the app's buffer release channel.
+    BindLane {
+        /// The layer the lane may change.
+        layer: u64,
+        /// Nonzero, increasing per layer; revocation names it.
+        generation: u32,
+    },
+    /// End a frame lane. Lane frames arriving later are refused to the app.
+    RevokeLane {
+        /// The lane's layer.
+        layer: u64,
+        /// The generation `BindLane` gave.
+        generation: u32,
+    },
 }
 
 /// Layer metadata with an optional descriptor index scoped to this packet.
@@ -249,6 +329,24 @@ pub struct BatchLayer {
 
 fn decode_layer(p: &[u8], fenced: bool) -> Result<Layer, WireError> {
     let flags = read_u32(p, 64)?;
+    let damaged = flags & 2 != 0;
+    let keep = flags & 4 != 0;
+    if flags > 7 || (damaged && p.len() < DAMAGE_RECORD) {
+        return Err(WireError::Field);
+    }
+    let damage = if damaged {
+        Some((
+            read_u64(p, 72)?,
+            [
+                read_u32(p, 80)?,
+                read_u32(p, 84)?,
+                read_u32(p, 88)?,
+                read_u32(p, 92)?,
+            ],
+        ))
+    } else {
+        None
+    };
     let layer = Layer {
         id: read_u64(p, 0)?,
         buffer: read_u64(p, 8)?,
@@ -267,10 +365,14 @@ fn decode_layer(p: &[u8], fenced: bool) -> Result<Layer, WireError> {
         ],
         transform: read_u32(p, 56)?,
         alpha: read_u32(p, 60)?,
-        opaque: flags == 1,
+        opaque: flags & 1 != 0,
         color: read_u32(p, 68)?,
+        damage,
+        keep,
     };
-    if flags > 1 || (layer.buffer == 0 && fenced) {
+    if (layer.buffer == 0 || keep) && (fenced || damaged)
+        || keep && (layer.buffer != 0 || layer.ticket != 0)
+    {
         return Err(WireError::Field);
     }
     Ok(layer)
@@ -278,16 +380,23 @@ fn decode_layer(p: &[u8], fenced: bool) -> Result<Layer, WireError> {
 
 fn decode_batch(p: &[u8], descriptors: usize) -> Result<Vec<BatchLayer>, WireError> {
     let count = read_u32(p, 0)? as usize;
-    if count == 0 || count > MAX_BATCH_LAYERS || p.len() != 4 + count * 76 {
+    if count == 0 || count > MAX_BATCH_LAYERS {
         return Err(WireError::Length);
     }
+    let record = if p.len() == 4 + count * (RECORD + 4) {
+        RECORD
+    } else if p.len() == 4 + count * (DAMAGE_RECORD + 4) {
+        DAMAGE_RECORD
+    } else {
+        return Err(WireError::Length);
+    };
     if descriptors > 4 {
         return Err(WireError::Descriptors);
     }
     let mut used = [false; 4];
     let mut layers = Vec::with_capacity(count);
-    for p in p[4..].chunks_exact(76) {
-        let index = read_u32(p, 72)?;
+    for p in p[4..].chunks_exact(record + 4) {
+        let index = read_u32(p, record)?;
         let fence_index = if index == u32::MAX {
             None
         } else {
@@ -299,7 +408,7 @@ fn decode_batch(p: &[u8], descriptors: usize) -> Result<Vec<BatchLayer>, WireErr
             Some(index)
         };
         layers.push(BatchLayer {
-            layer: decode_layer(p, fence_index.is_some())?,
+            layer: decode_layer(&p[..record], fence_index.is_some())?,
             fence_index,
         });
     }
@@ -313,6 +422,9 @@ fn decode_batch(p: &[u8], descriptors: usize) -> Result<Vec<BatchLayer>, WireErr
 /// when the sender does not wait for individual stage acknowledgements.
 pub struct Staging<T> {
     layers: Vec<(Layer, Option<T>)>,
+    /// Which layers arrived as keep records: a scene that waits is filled
+    /// again on each attempt, from what the layer shows by then.
+    kept: Vec<bool>,
     failed: bool,
 }
 
@@ -320,6 +432,7 @@ impl<T> Default for Staging<T> {
     fn default() -> Self {
         Self {
             layers: Vec::new(),
+            kept: Vec::new(),
             failed: false,
         }
     }
@@ -332,8 +445,57 @@ impl<T> Staging<T> {
             self.failed = true;
             return false;
         }
+        self.kept.push(layer.keep);
         self.layers.push((layer, acquire));
         true
+    }
+
+    /// Put what each kept layer shows in its place: `shows` gives a layer's
+    /// allocation and ticket. False when a kept layer shows nothing.
+    pub fn fill_kept(&mut self, mut shows: impl FnMut(u64) -> Option<(u64, u64)>) -> bool {
+        self.fill_kept_with(|id| shows(id).map(|(buffer, ticket)| (buffer, ticket, None)))
+    }
+
+    /// As [`Self::fill_kept`], with the acquire fence of a frame that is not
+    /// shown yet; a layer filled again gives up the fence of its last fill.
+    pub fn fill_kept_with(
+        &mut self,
+        mut shows: impl FnMut(u64) -> Option<(u64, u64, Option<T>)>,
+    ) -> bool {
+        let mut filled = true;
+        for ((l, acquire), kept) in self.layers.iter_mut().zip(&self.kept) {
+            if !kept {
+                continue;
+            }
+            match shows(l.id) {
+                Some((buffer, ticket, fence)) => {
+                    l.buffer = buffer;
+                    l.ticket = ticket;
+                    l.keep = false;
+                    *acquire = fence;
+                }
+                None => filled = false,
+            }
+        }
+        filled
+    }
+
+    /// The layers that arrived as keep records.
+    pub fn kept_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.layers
+            .iter()
+            .zip(&self.kept)
+            .filter(|(_, kept)| **kept)
+            .map(|((l, _), _)| l.id)
+    }
+
+    /// The layers as the sender sent them, kept layers left out.
+    pub fn sent(&self) -> impl Iterator<Item = &Layer> {
+        self.layers
+            .iter()
+            .zip(&self.kept)
+            .filter(|(_, kept)| !**kept)
+            .map(|((l, _), _)| l)
     }
 
     /// Whether any stage in the current scene exceeded its resource bound.
@@ -349,12 +511,14 @@ impl<T> Staging<T> {
     /// Abort or reject a scene, closing owned resources and retaining capacity.
     pub fn clear(&mut self) {
         self.layers.clear();
+        self.kept.clear();
         self.failed = false;
     }
 
     /// Take a validated scene; callers restore its empty allocation after use.
     pub fn take(&mut self) -> Vec<(Layer, Option<T>)> {
         self.failed = false;
+        self.kept.clear();
         std::mem::take(&mut self.layers)
     }
 
@@ -468,6 +632,47 @@ pub fn assess_scene<'a>(
     }
 }
 
+/// One allocation's metadata: 40 bytes, then offset and stride per plane, one
+/// descriptor per plane.
+pub(crate) fn decode_buffer(p: &[u8], descriptors: usize) -> Result<Buffer, WireError> {
+    if p.len() < 40 {
+        return Err(WireError::Length);
+    }
+    let n = read_u32(p, 36)? as usize;
+    if n == 0 || n > 4 || n != descriptors || p.len() != 40 + n * 8 {
+        return Err(WireError::Descriptors);
+    }
+    let b = Buffer {
+        id: read_u64(p, 0)?,
+        width: read_u32(p, 8)?,
+        height: read_u32(p, 12)?,
+        fourcc: read_u32(p, 16)?,
+        modifier: read_u64(p, 24)?,
+        planes: (0..n)
+            .map(|i| {
+                Ok(Plane {
+                    offset: read_u32(p, 40 + i * 8)?,
+                    stride: read_u32(p, 44 + i * 8)?,
+                })
+            })
+            .collect::<Result<_, WireError>>()?,
+    };
+    if b.id == 0
+        || b.width == 0
+        || b.height == 0
+        || b.width > 16384
+        || b.height > 16384
+        || b.fourcc == 0
+        || b.modifier == u64::MAX
+        || read_u32(p, 20)? != 0
+        || read_u32(p, 32)? != 0
+        || b.planes.iter().any(|p| p.stride == 0)
+    {
+        return Err(WireError::Field);
+    }
+    Ok(b)
+}
+
 /// Decode a complete record with exact ancillary descriptor accounting.
 pub fn decode(bytes: &[u8], descriptors: usize) -> Result<Request, WireError> {
     if bytes.len() < 16
@@ -494,41 +699,7 @@ pub fn decode(bytes: &[u8], descriptors: usize) -> Result<Request, WireError> {
             } else {
                 (None, p)
             };
-            if p.len() < 40 {
-                return Err(WireError::Length);
-            }
-            let n = read_u32(p, 36)? as usize;
-            if n == 0 || n > 4 || n != descriptors || p.len() != 40 + n * 8 {
-                return Err(WireError::Descriptors);
-            }
-            let b = Buffer {
-                id: read_u64(p, 0)?,
-                width: read_u32(p, 8)?,
-                height: read_u32(p, 12)?,
-                fourcc: read_u32(p, 16)?,
-                modifier: read_u64(p, 24)?,
-                planes: (0..n)
-                    .map(|i| {
-                        Ok(Plane {
-                            offset: read_u32(p, 40 + i * 8)?,
-                            stride: read_u32(p, 44 + i * 8)?,
-                        })
-                    })
-                    .collect::<Result<_, WireError>>()?,
-            };
-            if b.id == 0
-                || b.width == 0
-                || b.height == 0
-                || b.width > 16384
-                || b.height > 16384
-                || b.fourcc == 0
-                || b.modifier == u64::MAX
-                || read_u32(p, 20)? != 0
-                || read_u32(p, 32)? != 0
-                || b.planes.iter().any(|p| p.stride == 0)
-            {
-                return Err(WireError::Field);
-            }
+            let b = decode_buffer(p, descriptors)?;
             Ok(if let Some(attempt) = attempt {
                 Request::RegisterAsync { attempt, buffer: b }
             } else {
@@ -536,7 +707,7 @@ pub fn decode(bytes: &[u8], descriptors: usize) -> Result<Request, WireError> {
             })
         }
         3 if p.len() == 8 && descriptors == 0 => Ok(Request::Unregister(read_u64(p, 0)?)),
-        opcode @ (4 | 7) if p.len() == 72 && descriptors <= 1 => {
+        opcode @ (4 | 7) if matches!(p.len(), RECORD | DAMAGE_RECORD) && descriptors <= 1 => {
             let l = decode_layer(p, descriptors != 0)?;
             Ok(if opcode == 7 {
                 Request::StageAsync(l)
@@ -569,8 +740,54 @@ pub fn decode(bytes: &[u8], descriptors: usize) -> Result<Request, WireError> {
             })
         }
         6 if p.is_empty() && descriptors == 0 => Ok(Request::Abort),
+        16 if p.len() == 60 && descriptors == 0 => {
+            let id = read_u32(p, 0)?;
+            let flags = read_u32(p, 8)?;
+            if id == 0 || id > MAX_DESCRIPTIONS || flags > 3 {
+                return Err(WireError::Field);
+            }
+            let word = |i: usize| read_u32(p, 12 + i * 4);
+            let mut primaries = [0; 8];
+            for (i, v) in primaries.iter_mut().enumerate() {
+                *v = word(i)? as i32;
+            }
+            Ok(Request::Describe(Description {
+                id,
+                dataspace: read_u32(p, 4)?,
+                mastering: (flags & 1 != 0).then_some((primaries, word(8)?, word(9)?)),
+                light: (flags & 2 != 0).then_some((word(10)?, word(11)?)),
+            }))
+        }
+        opcode @ (14 | 15)
+            if p.len() == 16
+                && descriptors == if opcode == 14 { 2 } else { 0 }
+                && read_u64(p, 0)? != 0
+                && read_u32(p, 8)? != 0
+                && read_u32(p, 12)? == 0 =>
+        {
+            let (layer, generation) = (read_u64(p, 0)?, read_u32(p, 8)?);
+            Ok(if opcode == 14 {
+                Request::BindLane { layer, generation }
+            } else {
+                Request::RevokeLane { layer, generation }
+            })
+        }
         _ => Err(WireError::Length),
     }
+}
+
+/// Encode a `Describe` request, as `SurfaceFlinger` sends it.
+#[allow(clippy::cast_sign_loss)] // Primaries travel as their two's complement.
+pub fn describe(d: &Description) -> Vec<u8> {
+    let (primaries, min, max) = d.mastering.unwrap_or_default();
+    let (cll, fall) = d.light.unwrap_or_default();
+    let flags = u32::from(d.mastering.is_some()) | u32::from(d.light.is_some()) << 1;
+    let mut words = vec![d.id, d.dataspace, flags];
+    words.extend(primaries.iter().map(|v| *v as u32));
+    words.extend([min, max, cll, fall]);
+    let mut bytes = response(16, &words);
+    bytes[4..8].copy_from_slice(&16_u32.to_le_bytes());
+    bytes
 }
 
 /// Encode a small descriptor-free acknowledgement or release notification.
@@ -599,6 +816,20 @@ pub const SCENE_UNPLACEABLE: i32 = -95;
 /// Scene rejection for this scene only (EAGAIN); the next one may be accepted.
 pub const SCENE_RETRY: i32 = -11;
 
+/// A frame lane of this generation showed its first frame: `SurfaceFlinger`
+/// waits for its app's catch-up before composing that layer.
+#[allow(clippy::cast_possible_truncation)] // Layer IDs split into low and high words.
+pub fn lane_shown(layer: u64, generation: u32) -> Vec<u8> {
+    response(0x8008, &[layer as u32, (layer >> 32) as u32, generation])
+}
+
+/// The host ended a frame lane of this generation itself: its app closed
+/// it, or sent what the host cannot show. `SurfaceFlinger` revokes it.
+#[allow(clippy::cast_possible_truncation)] // Layer IDs split into low and high words.
+pub fn lane_ended(layer: u64, generation: u32) -> Vec<u8> {
+    response(0x8009, &[layer as u32, (layer >> 32) as u32, generation])
+}
+
 /// Scene acceptance is metadata, and must never imply producer buffer release.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Split ID and signed wire status.
 pub fn commit_result(scene: u64, code: i32) -> Vec<u8> {
@@ -622,6 +853,75 @@ pub fn import_result(attempt: u64, buffer: u64, code: i32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_lane_requests_and_keep_records_decode_strictly() {
+        use super::*;
+        let lane = |op: u32, layer: u64, generation: u32, fds: u32| {
+            let mut bytes = response(op, &[layer as u32, (layer >> 32) as u32, generation, 0]);
+            bytes[12..16].copy_from_slice(&fds.to_le_bytes());
+            bytes
+        };
+        assert_eq!(
+            decode(&lane(14, 9, 1, 2), 2).unwrap(),
+            Request::BindLane {
+                layer: 9,
+                generation: 1
+            }
+        );
+        assert_eq!(
+            decode(&lane(15, 9, 1, 0), 0).unwrap(),
+            Request::RevokeLane {
+                layer: 9,
+                generation: 1
+            }
+        );
+        // Binding needs both descriptors; revoking takes none; zero IDs fail.
+        assert!(decode(&lane(14, 9, 1, 1), 1).is_err());
+        assert!(decode(&lane(15, 9, 1, 1), 1).is_err());
+        assert!(decode(&lane(14, 0, 1, 2), 2).is_err());
+        assert!(decode(&lane(15, 9, 0, 0), 0).is_err());
+        // A keep record names only its layer and geometry.
+        let record = |buffer: u32, ticket: u32, flags: u32| {
+            response(
+                7,
+                &[
+                    3,
+                    0,
+                    buffer,
+                    0,
+                    ticket,
+                    0,
+                    0,
+                    0,
+                    800,
+                    600,
+                    0,
+                    0,
+                    800 * 256,
+                    600 * 256,
+                    0,
+                    u32::MAX,
+                    flags,
+                    0,
+                ],
+            )
+        };
+        let Request::StageAsync(keep) = decode(&record(0, 0, 5), 0).unwrap() else {
+            panic!()
+        };
+        assert!(keep.keep && keep.opaque);
+        assert!(
+            !keep.validate(800, 600, None),
+            "keep is replaced before validation"
+        );
+        assert!(decode(&record(5, 0, 4), 0).is_err());
+        assert!(decode(&record(0, 2, 4), 0).is_err());
+        let mut fenced = record(0, 0, 4);
+        fenced[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(decode(&fenced, 1).is_err());
+        assert!(decode(&record(0, 0, 8), 0).is_err());
+    }
+
     #[test]
     fn batched_scene_validates_fence_ownership_and_bounded_chunks() {
         use super::*;
@@ -930,6 +1230,60 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_layer_filled_with_a_due_lane_frame_carries_its_fence_once() {
+        let mut staging = Staging::<u32>::default();
+        let mut keep = layer();
+        keep.id = 2;
+        keep.buffer = 0;
+        keep.ticket = 0;
+        keep.keep = true;
+        assert!(staging.push(layer(), None));
+        assert!(staging.push(keep, None));
+        assert_eq!(staging.kept_ids().collect::<Vec<_>>(), [2]);
+        // A SurfaceFlinger scene shows the lane's newer frame, behind its fence.
+        assert!(staging.fill_kept_with(|id| (id == 2).then_some((
+            1 << 63 | 6,
+            1 << 63 | 41,
+            Some(7)
+        ))));
+        assert_eq!(staging.layers()[1].1, Some(7));
+        // Tried again with what the layer shows by then: no fence is left over.
+        assert!(staging.fill_kept(|id| (id == 2).then_some((1 << 63 | 6, 1 << 63 | 41))));
+        assert_eq!(staging.layers()[1].1, None);
+        assert_eq!(staging.kept_ids().count(), 1);
+    }
+
+    #[test]
+    fn a_waiting_scene_fills_kept_layers_again_on_each_attempt() {
+        let mut staging = Staging::<()>::default();
+        let mut keep = layer();
+        keep.id = 2;
+        keep.buffer = 0;
+        keep.ticket = 0;
+        keep.keep = true;
+        assert!(staging.push(layer(), None));
+        assert!(staging.push(keep, None));
+        // Only what the sender named itself is checked as its own.
+        assert_eq!(staging.sent().count(), 1);
+        let mut shown = (1 << 63 | 5, 1 << 63 | 40);
+        assert!(staging.fill_kept(|id| (id == 2).then_some(shown)));
+        assert_eq!(staging.layers()[1].0.buffer, shown.0);
+        assert!(!staging.layers()[1].0.keep);
+        // The scene waited; the app's lane showed a newer frame meanwhile.
+        shown = (1 << 63 | 6, 1 << 63 | 41);
+        assert_eq!(staging.sent().count(), 1);
+        assert!(staging.fill_kept(|id| (id == 2).then_some(shown)));
+        assert_eq!(
+            (staging.layers()[1].0.buffer, staging.layers()[1].0.ticket),
+            shown
+        );
+        assert!(!staging.fill_kept(|_| None));
+        staging.clear();
+        assert!(staging.push(layer(), None));
+        assert_eq!(staging.sent().count(), 1);
+    }
+
+    #[test]
     fn completed_scene_recycles_storage_for_the_next_transaction() {
         let mut staging = Staging::<()>::default();
         for _ in 0..MAX_LAYERS {
@@ -969,6 +1323,8 @@ mod tests {
             alpha: u32::MAX,
             opaque: true,
             color: 0,
+            damage: None,
+            keep: false,
         }
     }
     #[test]
@@ -1190,6 +1546,78 @@ mod tests {
     }
 
     #[test]
+    fn damage_records_carry_their_base_read_and_area() {
+        let mut words = vec![
+            2,
+            0,
+            8,
+            0,
+            9,
+            0,
+            0,
+            0,
+            800,
+            600,
+            0,
+            0,
+            800 * 256,
+            600 * 256,
+            0,
+            u32::MAX,
+            3,
+            0,
+        ];
+        words.extend_from_slice(&[5, 0, 10, 20, 30, 40]);
+        let mut expected = layer();
+        expected.damage = Some((5, [10, 20, 30, 40]));
+        assert_eq!(
+            decode(&response(7, &words), 0).unwrap(),
+            Request::StageAsync(expected.clone())
+        );
+        assert!(expected.validate(800, 600, Some(&buffer())));
+        // Without the flag the extra words carry nothing.
+        words[16] = 1;
+        assert_eq!(
+            decode(&response(7, &words), 0).unwrap(),
+            Request::StageAsync(layer())
+        );
+        // Unknown flags and damage on a solid layer fail closed.
+        words[16] = 7;
+        assert!(decode(&response(7, &words), 0).is_err());
+        words[16] = 3;
+        words[2] = 0;
+        assert!(decode(&response(7, &words), 0).is_err());
+        words[2] = 8;
+        // A batch holds records of one size; the index follows the record.
+        let mut batch = vec![2];
+        for index in [u32::MAX, u32::MAX] {
+            batch.extend_from_slice(&words);
+            batch.push(index);
+        }
+        let Request::StageBatch(layers) = decode(&response(11, &batch), 0).unwrap() else {
+            panic!()
+        };
+        assert!(
+            layers
+                .iter()
+                .all(|l| l.layer == expected && l.fence_index.is_none())
+        );
+        batch.truncate(batch.len() - 1);
+        assert!(decode(&response(11, &batch), 0).is_err());
+        // Damage must lie in the buffer and refer to an earlier read.
+        for damage in [
+            (5, [790, 0, 20, 10]),
+            (5, [0, 0, 0, 10]),
+            (0, [0, 0, 1, 1]),
+            (9, [0, 0, 1, 1]),
+        ] {
+            let mut l = layer();
+            l.damage = Some(damage);
+            assert!(!l.validate(800, 600, Some(&buffer())), "{damage:?}");
+        }
+    }
+
+    #[test]
     fn malformed_or_cross_version_packets_are_rejected() {
         let mut p = response(1, &[]);
         assert_eq!(decode(&p, 0), Ok(Request::Config));
@@ -1198,5 +1626,35 @@ mod tests {
         assert!(decode(&p, 0).is_err());
         assert!(decode(&response(5, &[1, 800, 600, 2]), 0).is_ok());
         assert!(decode(&response(5, &[1, 800, 600]), 0).is_err());
+    }
+
+    #[test]
+    fn colour_descriptions_round_trip() {
+        let d = Description {
+            id: 3,
+            dataspace: 0x0918_0000,
+            mastering: Some((
+                [
+                    708_000, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000,
+                ],
+                50,
+                1000,
+            )),
+            light: Some((1000, 400)),
+        };
+        assert_eq!(decode(&describe(&d), 0), Ok(Request::Describe(d)));
+        let plain = Description {
+            mastering: None,
+            light: None,
+            ..d
+        };
+        assert_eq!(decode(&describe(&plain), 0), Ok(Request::Describe(plain)));
+        let mut bad = describe(&Description {
+            id: MAX_DESCRIPTIONS + 1,
+            ..plain
+        });
+        assert!(decode(&bad, 0).is_err());
+        bad = describe(&plain);
+        assert!(decode(&bad, 1).is_err());
     }
 }

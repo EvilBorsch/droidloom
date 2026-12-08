@@ -1,8 +1,11 @@
 //! Rust orchestration around makepkg's standard package interface.
 mod base;
 mod components;
+mod distros;
+mod gapps;
 mod runner;
 mod shipping;
+mod teto;
 mod validation;
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -103,6 +106,9 @@ enum Action {
         #[arg(long)]
         clean: bool,
     },
+    /// Make Debian and RPM packages from the mounted pacman packages.
+    #[command(hide = true)]
+    Convert,
     #[command(hide = true)]
     Compile {
         #[arg(long)]
@@ -295,6 +301,32 @@ fn podman(work: &Path) -> Command {
         .arg("--runroot")
         .arg(work.join("container-run"));
     command
+}
+/// Builds may use the memory nobody is using, less 4 GiB, and no swap. One that
+/// needs more is killed in its own group: without this, systemd-oomd kills the
+/// desktop session when an Android build fills memory and swap.
+fn limit_memory() -> Result<()> {
+    const SLICE: &str = "builds.slice";
+    const SPARE: u64 = 4 << 30;
+    let available = fs::read_to_string("/proc/meminfo")?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+        .ok_or("/proc/meminfo has no MemAvailable")?
+        * 1024;
+    let held = Command::new("systemctl")
+        .args(["--user", "show", "--property=MemoryCurrent", "--value", SLICE])
+        .output()?;
+    // Unset is shown as text, or as the largest 64-bit number.
+    let held = String::from_utf8_lossy(&held.stdout).trim().parse::<u64>().ok();
+    let held = held.filter(|bytes| *bytes < 1 << 50).unwrap_or(0);
+    let limit = (available + held).saturating_sub(SPARE);
+    if limit < 2 << 30 {
+        return Err(format!("only {} MiB of memory is free; a build now could take the desktop down", available >> 20).into());
+    }
+    run(Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime", SLICE])
+        .arg(format!("MemoryMax={limit}"))
+        .arg("MemorySwapMax=0"))
 }
 fn build_workspace(repo: &Path) -> Result<PathBuf> {
     let work = std::env::var_os("DROIDLOOM_PACKAGE_WORK")
@@ -490,6 +522,7 @@ fn build(
     base::fetch_published(architecture.name(), &cache.join(&published))?;
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
+    limit_memory()?;
     let mut container = podman(&work);
     if let Some(baseline) = &baseline {
         eprintln!(
@@ -498,7 +531,8 @@ fn build(
         );
     }
     container
-        .args(["run", "--rm", "--userns=keep-id", "--user"])
+        .args(["run", "--rm", "--cgroup-parent=builds.slice"])
+        .args(["--userns=keep-id", "--user"])
         .arg(format!("{uid}:{gid}"));
     if cpuset {
         container.arg("--cpuset-cpus").arg(
@@ -575,10 +609,15 @@ fn build(
         container.arg("--component").arg(component.name());
     }
     run_logged(&mut container, &log)?;
+    // A full x86_64 build just compiled Teto into its image; a component
+    // build may not have, so its product can be older.
+    if architecture == Architecture::X86_64 && components.is_empty() {
+        teto::pack(&repo, &cache, &output)?;
+    }
     let mut packages = fs::read_dir(&output)?
         .map(|e| e.map(|e| e.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    packages.retain(|p| p.extension() == Some(OsStr::new("zst")));
+    packages.retain(|p| p.to_string_lossy().ends_with(".pkg.tar.zst"));
     packages.sort();
     let decision = base::Decision::read(&output.join("base.json"))?;
     if packages.len() != 2 + usize::from(decision.packed) {
@@ -661,8 +700,10 @@ fn candidate(
     base::fetch_published(architecture.name(), &work.join("build").join(&published))?;
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
+    limit_memory()?;
     run(podman(&work)
-        .args(["run", "--rm", "--userns=keep-id", "--user"])
+        .args(["run", "--rm", "--cgroup-parent=builds.slice"])
+        .args(["--userns=keep-id", "--user"])
         .arg(format!("{uid}:{gid}"))
         .args([
             "--env",
@@ -1016,6 +1057,11 @@ fn execute() -> Result<()> {
             clean,
             component,
         } => in_container(architecture, jobs, clean, component),
+        Action::Convert => distros::in_container(
+            Path::new("/packages"),
+            Path::new("/build"),
+            Path::new("/output"),
+        ),
         Action::Compile {
             source,
             work,

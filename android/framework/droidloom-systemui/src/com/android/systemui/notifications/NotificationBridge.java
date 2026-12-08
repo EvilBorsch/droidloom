@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.media.session.MediaSession;
 import com.android.droidloom.runtime.HostChannel;
 import android.os.Bundle;
 import android.os.Handler;
@@ -27,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.UUID;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -49,6 +51,9 @@ public final class NotificationBridge extends NotificationListenerService implem
     private boolean dirty;
     private volatile boolean stopped, connected, listening;
     private volatile HostChannel socket;
+    // A media notification whose session the host already holds as a player
+    // stays in Android: the player is the host's card for it.
+    private volatile Predicate<MediaSession.Token> hostPlayer = token -> false;
     private static final class Entry {
         final StatusBarNotification sbn;
         final String version;
@@ -58,6 +63,17 @@ public final class NotificationBridge extends NotificationListenerService implem
         }
     }
     public NotificationBridge(Context context) { this.context=context; main=new Handler(context.getMainLooper()); }
+    /** Names the media sessions the host shows as players; their notifications stay here. */
+    public void setHostPlayers(Predicate<MediaSession.Token> players) { hostPlayer=players; }
+    /** Sends the set again, for a changed [setHostPlayers] answer. */
+    public void refresh() { synchronized(lock) { dirty=true; lock.notifyAll(); } }
+    private boolean shownAsPlayer(StatusBarNotification sbn) {
+        Bundle extras=sbn.getNotification().extras;
+        if(extras==null) return false;
+        try {
+            return hostPlayer.test(extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token.class));
+        } catch(RuntimeException e) { return false; }
+    }
     public void start() {
         try {
             registerAsSystemService(context, new ComponentName(context, NotificationBridge.class), UserHandle.USER_SYSTEM);
@@ -155,6 +171,9 @@ public final class NotificationBridge extends NotificationListenerService implem
                     entries=new ArrayList<>(active.values()); dirty=false;
                     alerts=new HashSet<>(alerting); alerting.clear();
                 }
+                // Removed from the host like a dismissed one; back as a new post
+                // when the player goes.
+                entries.removeIf(entry -> shownAsPlayer(entry.sbn));
                 LinkedHashMap<String,String> next = new LinkedHashMap<>();
                 if(initial) send(out,new JSONObject().put("type","begin"));
                 else {
@@ -258,8 +277,18 @@ public final class NotificationBridge extends NotificationListenerService implem
     }
     /** RGBA8888 as hex: half the size of a JSON number array. */
     private static String pixels(Drawable drawable,int size) {
-        Bitmap bitmap=Bitmap.createBitmap(size,size,Bitmap.Config.ARGB_8888);
-        drawable.setBounds(0,0,size,size); drawable.draw(new Canvas(bitmap));
+        // Drawn near its own size and halved with filtering down to size: one
+        // filtered step from far above skips source pixels and leaves round
+        // edges grainy.
+        int own=Math.max(drawable.getIntrinsicWidth(),drawable.getIntrinsicHeight());
+        int drawn=size; while(drawn*2<=Math.min(own,size*8)) drawn*=2;
+        Bitmap bitmap=Bitmap.createBitmap(drawn,drawn,Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0,0,drawn,drawn); drawable.draw(new Canvas(bitmap));
+        while(drawn>size) {
+            drawn/=2;
+            Bitmap half=Bitmap.createScaledBitmap(bitmap,drawn,drawn,true);
+            bitmap.recycle(); bitmap=half;
+        }
         int[] pixels=new int[size*size]; bitmap.getPixels(pixels,0,size,0,0,size,size); bitmap.recycle();
         StringBuilder out=new StringBuilder(size*size*8);
         for(int pixel:pixels) { hex(out,(pixel>>16)&255); hex(out,(pixel>>8)&255); hex(out,pixel&255); hex(out,(pixel>>>24)&255); }
@@ -288,7 +317,7 @@ public final class NotificationBridge extends NotificationListenerService implem
                 int index=Integer.parseInt(action.substring(7));
                 if(index>=0 && index<n.actions.length && n.actions[index].getRemoteInputs()==null) intent=n.actions[index].actionIntent;
             }
-            ActivityOptions options=ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            ActivityOptions options=ActivityOptions.makeBasic().setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS);
             if(intent==null) {
                 Intent launch=action.equals("default")?launchIntent(entry.sbn):null;
                 if(launch!=null) context.startActivityAsUser(launch,options.toBundle(),entry.sbn.getUser());

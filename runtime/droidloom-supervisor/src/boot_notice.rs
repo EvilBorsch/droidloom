@@ -96,11 +96,10 @@ fn record() -> Option<PathBuf> {
         .then(|| runtime.join("droidloom/boot-notice"))
 }
 
-/// Shows a Droidloom notification in place of the one with ID `replaces`
-/// (0: a new one), for `timeout_ms` (0: until dismissed); its ID, or None
-/// without a notification service. The timeout is never negative: busctl
-/// would take "-1" for an option of its own.
-pub(crate) fn notify(replaces: u32, summary: &str, body: &str, timeout_ms: u32) -> Option<u32> {
+/// Shows a notification in place of the one with ID `replaces` (0: a new one)
+/// for `timeout_ms` (0: until dismissed). Its ID; None without a service.
+#[must_use]
+pub fn notify(replaces: u32, summary: &str, body: &str, timeout_ms: u32) -> Option<u32> {
     let replaces = replaces.to_string();
     let timeout = timeout_ms.to_string();
     let shown = busctl(&[
@@ -116,7 +115,7 @@ pub(crate) fn notify(replaces: u32, summary: &str, body: &str, timeout_ms: u32) 
         &timeout,
     ]);
     // "u 42": the ID of the notice shown.
-    shown.and_then(|reply| reply.trim().strip_prefix("u ")?.parse().ok())
+    shown?.trim().strip_prefix("u ")?.parse().ok()
 }
 
 /// Calls the session's notification service; None without one.

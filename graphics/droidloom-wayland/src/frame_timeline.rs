@@ -38,6 +38,7 @@ pub(super) use protocol::denial_output_frame_timeline_v1::{
     self as output_timeline, DenialOutputFrameTimelineV1 as OutputTimeline,
 };
 use protocol::denial_surface_frame_timeline_v1::DenialSurfaceFrameTimelineV1;
+pub(super) use protocol::denial_surface_frame_timeline_v1::DenialSurfaceFrameTimelineV1 as SurfaceTimelineProxy;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Identity {
@@ -134,6 +135,27 @@ impl Surface {
     ) -> Self {
         Self(manager.get_surface_timeline(surface, qh, ()))
     }
+    /// The frame rate the content is made for (mHz, zero for none).
+    pub fn set_frame_rate(&self, millihz: u32) {
+        if self.0.version() >= 2 {
+            self.0.set_frame_rate(millihz);
+        }
+    }
+    pub fn is(&self, proxy: &DenialSurfaceFrameTimelineV1) -> bool {
+        self.0 == *proxy
+    }
+    /// Hands Denial a cycle counter of thread `tid`, which makes the
+    /// content.
+    pub fn add_content_thread(&self, tid: u32, counter: std::os::fd::BorrowedFd<'_>) {
+        if self.0.version() >= 4 {
+            self.0.add_content_thread(tid, counter);
+        }
+    }
+    pub fn remove_content_thread(&self, tid: u32) {
+        if self.0.version() >= 4 {
+            self.0.remove_content_thread(tid);
+        }
+    }
     pub fn target(&self, target: &Target) {
         let (epoch_hi, epoch_lo) = split_point(target.identity.epoch);
         let (sequence_hi, sequence_lo) = split_point(target.identity.sequence);
@@ -156,6 +178,8 @@ pub(super) struct Target {
     timeline: OutputTimeline,
     pub identity: Identity,
     pub latch_ns: u64,
+    pub presentation_ns: u64,
+    pub reserved_ns: u64,
 }
 
 pub(super) struct Reservation {
@@ -212,6 +236,15 @@ pub(super) struct Timeline {
     pub queued: Option<QueuedFrame>,
     // Frames that reached an offered grant after its latch.
     pub late: u64,
+    /// The rates the subscribed output switches between (mHz, the user's
+    /// first); empty when it shows one.
+    pub refresh_rates: Vec<u32>,
+    /// The frame rate last given the surface timeline.
+    pub frame_rate_sent: u32,
+    /// The CPU floor Denial last asked for the task's app.
+    pub cpu_floor: u32,
+    /// Whether Denial wants the threads that make the content.
+    pub content_wanted: bool,
 }
 impl Timeline {
     pub fn new<D: Dispatch<DenialSurfaceFrameTimelineV1, ()> + 'static>(
@@ -230,6 +263,13 @@ impl Timeline {
             self.schedule.finish(identity, terminal);
         }
     }
+    pub fn next_grant(&self) -> Option<Grant> {
+        if !self.exact || !self.subscription.as_ref()?.armed {
+            return None;
+        }
+        self.schedule.offered
+    }
+
     pub fn reserve(&mut self, now: u64) -> Option<Reservation> {
         if !self.exact {
             return Some(Reservation { target: None });
@@ -253,6 +293,8 @@ impl Timeline {
                 timeline: subscription.proxy.clone(),
                 identity: grant.identity,
                 latch_ns: grant.latch_deadline_ns,
+                presentation_ns: grant.presentation_target_ns,
+                reserved_ns: now,
             }),
         })
     }
@@ -395,6 +437,8 @@ impl App {
             task.timeline.subscription = None;
             task.timeline.schedule.epoch = None;
             task.timeline.schedule.last_sequence = 0;
+            // A new subscription announces its output's rates.
+            task.timeline.refresh_rates.clear();
             if let (Some(manager), Some(output)) = (&self.frame_timeline_manager, output) {
                 let proxy = manager.get_timeline(&output, qh, object);
                 task.timeline.subscription =
@@ -402,7 +446,7 @@ impl App {
             }
         }
         self.refresh_clock(qh);
-        Ok(())
+        self.update_refresh_rates()
     }
 
     pub(super) fn flush_timeline_frames(
@@ -483,17 +527,36 @@ impl Dispatch<OutputTimeline, TaskObjectId> for App {
                 event @ output_timeline::Event::Grant { .. } => {
                     let grant = wire_grant(event)?;
                     let now = monotonic_timestamp_nanos()?;
-                    state
-                        .tasks
-                        .get_mut(object)
-                        .unwrap()
-                        .timeline
-                        .schedule
-                        .offer(grant, now);
+                    let task = state.tasks.get_mut(object).unwrap();
+                    task.timeline.schedule.offer(grant, now);
+                    // The grant is also the vsync of the apps that send this
+                    // task's frames on lanes.
+                    if let Some(stream) = task.layers.as_ref()
+                        && task
+                            .timeline
+                            .next_grant()
+                            .is_some_and(|offered| offered.identity == grant.identity)
+                    {
+                        stream.lanes_vsync(
+                            now,
+                            grant.latch_deadline_ns,
+                            grant.presentation_target_ns,
+                            grant.refresh_period_ns,
+                        );
+                    }
                     state
                         .task_work
                         .mark(*object, readiness::TIMELINE | readiness::RELEASES);
                     state.clock_idle_check(now);
+                }
+                output_timeline::Event::RefreshRates { rates } => {
+                    state.tasks.get_mut(object).unwrap().timeline.refresh_rates = rates
+                        .chunks_exact(4)
+                        .filter_map(|rate| Some(u32::from_ne_bytes(rate.try_into().ok()?)))
+                        .filter(|&rate| rate != 0)
+                        .take(droidloom_denial_protocol::MAX_REFRESH_RATES)
+                        .collect();
+                    state.update_refresh_rates()?;
                 }
             }
             Ok::<(), PresenterError>(())
@@ -563,7 +626,27 @@ fn join(hi: u32, lo: u32) -> u64 {
 }
 
 wayland_client::delegate_noop!(App: ignore Manager);
-wayland_client::delegate_noop!(App: ignore DenialSurfaceFrameTimelineV1);
+impl Dispatch<DenialSurfaceFrameTimelineV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        proxy: &DenialSurfaceFrameTimelineV1,
+        event: protocol::denial_surface_frame_timeline_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use protocol::denial_surface_frame_timeline_v1::Event;
+        match event {
+            Event::CpuFloor { utilization } => state.cpu_floor_asked(proxy, utilization),
+            Event::ContentThreads { wanted } => state.content_threads_wanted(proxy, wanted != 0),
+            Event::ThreadFloor {
+                tid,
+                utilization,
+                ceiling,
+            } => state.thread_floor_asked(proxy, tid, utilization, ceiling),
+        }
+    }
+}
 
 // Removing an exact-mode global pauses its producers; it never selects portable
 // mode mid-stream. Output removal similarly waits for a new subscription/epoch.

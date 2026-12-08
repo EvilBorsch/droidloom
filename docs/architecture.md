@@ -130,6 +130,11 @@ eligible original Android buffers as synchronized Wayland subsurfaces. Denial
 samples those buffers in its desktop composition, removing the intermediate
 SurfaceFlinger task render. This policy applies to every task and supports
 multiple layers; it never checks application names.
+With `FRAME_LANES`, a settled direct layer also gets a frame lane: its app
+sends frames that change only the buffer straight to the presenter, which
+shows them in the layer's place and releases them through the app's release
+channel, without waking SurfaceFlinger
+([SurfaceFlinger as a shell](surfaceflinger-shell.md#stage-1-the-frame-lane)).
 
 The authenticated Composer broker delegates a pair of task-scoped sequenced
 sockets. Image planes are registered once, imports are confirmed asynchronously,
@@ -261,9 +266,13 @@ composition dequeue requests the current generation's three host targets; one
 request per generation bounds retries. Bootstrap uses the same demand path when
 a caller dequeues a target. Older peers retain eager allocation.
 Stale requests and closing windows allocate nothing. Resizing retires older
-targets under their existing GPU release rules; a pool already needed for the
-current geometry remains available for later fallback. Pending source imports
-can still require fallback, so savings depend on the workload. This removes
+targets under their existing GPU release rules. A pool for the current
+geometry stays for 10 s after SurfaceFlinger last composed into it, then goes
+too; a direct scene that kept the last composed frame under its layers gets
+the plain backing instead, so that frame's target goes with it. SurfaceFlinger
+drops its own imports of the targets after the same 10 s, and asks for a new
+pool when it composes again. A scene whose source
+imports are pending waits for them instead of falling back. This removes
 unnecessary allocations and target borrowing, not producer buffers or GPU fences.
 
 The presenter sleeps until a Wayland, Android transport, text-input, clipboard,
@@ -278,7 +287,13 @@ second on a still screen.
 Diagnostics are off by default. Each process reads them once, when it first
 checks: `DROIDLOOM_TRACE` in the host environment and
 `persist.vendor.droidloom.trace` inside Android, each a comma-separated list of
-`frames`, `audit` and `input`. A change takes a Droidloom restart. Without them
+`frames`, `audit`, `input` and `presents`. A change takes a Droidloom restart.
+
+`presents`, read by the presenter, logs one record for every frame the
+compositor presented (`frame_presented`, or `lane_frame_presented` for a frame
+its app sent on a frame lane, with its `display_ns`) or discarded
+(`frame_discarded`, `lane_frame_discarded`), unsampled, so a frame rate and its slow frames come from
+the frames the app made, not from the display's refreshes. Without them
 a check costs one load of a constant, and no diagnostic state is kept.
 
 `audit` logs aggregates at most once a second: the presenter's
@@ -385,22 +400,49 @@ for one. A task on an output of scale 1.5 with 160 per scale gets 240 dpi, so
 its contents keep their logical size on every screen. The private protocol
 carries it as `Density` (minor 11, capability `TASK_DENSITY`), sent before the
 configure it belongs to; the framework sets it as the task's requested
-`densityDpi` override, or drops the override for 0 or the display's own
-density. The file is watched, so a change reaches open windows at once.
+`densityDpi` override, or drops the override for 0. An override equal to the
+display's density stays, so the task keeps it when the display's changes. The
+file is watched, so a change reaches open windows at once.
 Without it, a task gets 160 per unit of scale: one dp is one logical pixel of
-the host, so Android apps match GTK and the shell at every scale. Since a
-task's density overrides the display's, `droidloomctl dpi` writes
-`dpiPerScale` along with the display density, creating the file when missing.
+the host, so Android apps match GTK and the shell at every scale.
+`droidloomctl dpi` writes `dpiPerScale`, creating the file when missing, and
+resets Android's font scale.
+
+Android's display takes the density of the largest output, the one the
+bootstrap canvas is: the presenter sends it on the bootstrap display's object,
+Composer queues it as task command 7, which names no task, and keeps it for a
+restarted framework, and the framework forces it as display 0's density.
+Processes without an activity (browser renderers, the GPU process, services)
+and application contexts lay out at the display's density, not a window's;
+with the display at 213 and windows at 345, Firefox drew pages at two thirds
+of their size.
 
 A window's density is known only once the window exists, after its activity
 started, and a density that arrives then is a configuration change: Android
-relaunches every activity that does not handle one. So the presenter also
-sends, on the bootstrap display's object, the density it expects for the next
-window: that of the task last given one, or of the largest output while no
-window is open. Composer queues it as task command 7, which names no task, and
-keeps it for a restarted framework; the framework creates application tasks
-with it (`Task.Builder` hunk of `0005-droidloom-authoritative-tasks.patch`). A
-window that opens on an output of another density still relaunches once.
+relaunches every activity that does not handle one. So the framework creates
+application tasks at the density it last gave a window, or the display's while
+none had one (`Task.Builder` hunk of `0005-droidloom-authoritative-tasks.patch`).
+A window that opens on an output of another density still relaunches once.
+
+### Transform hint
+
+Android's display here is the window itself and never turns, so
+SurfaceFlinger's transform hint is always 0. On a phone held sideways, apps
+then draw upright landscape buffers that Denial must turn for the portrait
+panel, which no display plane does.
+- Denial suggests each surface its output's transform
+  (`wl_surface.preferred_buffer_transform`).
+- The presenter sends it in the task's configure, as clockwise quarter turns.
+  A change on its own resends the configure with its serial, as a cadence
+  change does.
+- Composer queues it as task command 9, before the configure's resize.
+- The framework sets it as the task surface's fixed transform hint
+  (`setFixedTransformHint`, as WindowManager does for fixed-rotation apps).
+
+Apps that follow the hint (Vulkan's pre-transform) then draw already turned.
+Their layers reach Denial with a buffer transform that cancels the output's,
+and a full-screen game can go on a display plane unturned, as on stock
+Android. Apps that ignore the hint draw as before.
 
 ### On-screen keyboard
 
@@ -432,7 +474,36 @@ display takes, and forwards each grant to Composer (`FrameGrant`, protocol
 as a vsync, moved early by SurfaceFlinger's 1 ms phase offset plus a 2 ms
 budget. SurfaceFlinger's predictor fits Denial's phase-locked grid, and its
 frame wakes 2 ms before Denial latches, so it is targeted at that latch.
-Grants for other periods are not delivered.
+Grants for other periods are not delivered. An app wakes
+`debug.sf.late.app.duration` (9.33 ms) before SurfaceFlinger does.
+
+An app that sends its frames on a [frame lane](surfaceflinger-shell.md) takes
+its vsync from the grants themselves, which is the one clock between Denial
+and that app: Composer, SurfaceFlinger's predictor and `EventThread` are not
+on the way. The presenter sends each grant its task is offered down the
+task's lanes, for 250 ms after a lane's last frame. In the app, the display
+event dispatcher behind `Choreographer` (Java and NDK, any thread with a
+looper) arms a timer of its own for one of its client's frame intervals
+before the latch of the first grant the client can still make, a frame after
+its last wake: a whole frame to make each frame, as on a display of its own.
+`debug.sf.late.app.duration` stays with SurfaceFlinger's vsync. A latch after the newest grant's is taken from that grant's grid, as at
+120 Hz and above the grant for it comes later than the wake. The wake follows
+whatever latch the grant names: when Denial latches the task's buffer late
+for a direct plane, the app wakes that much later, and a change of the rule
+moves the wakes after the one already armed. SurfaceFlinger's vsync paces the app
+until the first grant and once they stop, and once a second the dispatcher
+still asks it one vsync, which the app does not see, for the frame interval
+SurfaceFlinger gives the app; the app runs at the whole number of the lane's
+refreshes nearest that interval. These wakes carry no vsync ID, so a frame
+the app sends through SurfaceFlinger meanwhile is shown as soon as it comes.
+HWUI's render thread and `Choreographer.getSfInstance()` stay on
+SurfaceFlinger's vsync
+([patch 0047](../android/surfaceflinger/0047-droidloom-lane-vsync.patch)).
+
+When Denial moves a grant's latch, for a buffer that enters or leaves a direct
+plane, the vsync Composer reports moves with it and can lie in the future.
+SurfaceFlinger's predictor takes samples off its grid only once its own are
+200 ms old, so its frames and the apps it paces keep the old phase that long.
 
 Every timeline subscription is armed only while Android draws. After 250 ms
 without a frame the presenter disarms them all at once; Denial, the presenter,
@@ -504,16 +575,19 @@ Acquire/release dependencies and per-buffer attachment rules remain unchanged.
 
 SurfaceFlinger retires imports from removed layers or obsolete allocation sizes
 on the next scene, instead of keeping every resize allocation until the 128-entry
-protocol cap. Compatible producer pools retain up to three recent spare imports
-per layer, with a task-wide spare budget of 12 imports and 96 MiB of mapper-reported
-allocation storage. Current and host-busy allocations are exempt from eviction;
+protocol cap. An idle import of a layer's current size and format stays while
+its producer still holds the buffer, so a video decoder's dozen buffers and an
+app's four full-window ones stay imported: a scene with a buffer imported again
+waits for the import while the host shows the last one. A buffer the producer freed leaves as soon as the
+host stops reading it. A task that shows nothing sends no scene; it retires
+what its producers freed in the task pass of each composition, which an app's
+uncache starts, and keeps its last scene's imports. Current and host-busy allocations are exempt from eviction;
 only a successful host unregister permits dropping the owning GraphicBuffer.
 Busy or pending imports retry after completion, including when the visible scene
 is otherwise unchanged. The existing protocol cap still bounds total admission.
-These limits bound spare retention per task, not all GPU memory or all clients'
-descriptor usage. Focused regressions cover repeated resizing, delayed releases,
-removed layers, count/byte pressure, actual descriptor closure and stable rotating
-producer pools; they do not substitute for device resize validation.
+Focused regressions cover repeated resizing, delayed releases, removed layers,
+freed buffers, actual descriptor closure and rotating video and app pools; they
+do not substitute for device resize validation.
 
 
 The timeline bridge now retains one private binary transfer syncobj per timeline,
@@ -627,8 +701,18 @@ Private-socket wire tests observe zero requests for two static children across
 commit 100 times. Regressions also cover new tickets on reused allocations,
 geometry changes, solid/buffer transitions, detach/reappearance and failed
 updates. This reduces Wayland protocol and state-processing work; no frame-time
-gain has been measured. Partial-damage transport is deferred for the current
-Denial target, and changed layers retain full-surface damage.
+gain has been measured.
+
+With optional `LAYER_DAMAGE` capability bit 8, a changed layer carries the
+bounds of its producer's surface damage in buffer pixels, together with the
+read ticket that damage is relative to: the producer's previous frame as last
+sent for that layer ([patch 0031](../android/surfaceflinger/0031-droidloom-layer-damage.patch)).
+Such records are 96 bytes instead of 72 (100 and 76 in scene batches); one
+packet holds one size. SurfaceFlinger sends damage only when the previous frame
+is the one directly before. The host uses it only when the view still shows
+that read in the same place; otherwise, and for unknown or empty damage, the
+whole buffer is damaged as before. A window that changes a small area per frame
+no longer makes the compositor redraw it whole.
 
 The layer stream advertises optional `ASYNC_STAGE` capability bit 2. Updated
 SurfaceFlinger sends opcode 7 for each layer without waiting for individual
@@ -673,7 +757,9 @@ acceptance schedules another composition using the latest Android snapshot.
 Rejected scenes release only their newly tracked, never-attached reads and force
 a composed fallback; reused reads retain their original GPU dependencies.
 Status -95 means the host cannot place the arrangement at all, such as a layer
-edge off its logical pixel grid: the sender composes it without asking again
+edge off its logical pixel grid on a compositor without Denial's exact
+placement (`denial-exact-placement-v1`, which places each layer's subsurface on
+the task's own pixels and so lifts the grid): the sender composes it without asking again
 until its layers, size or configure serial change. Status -11 rejects only that
 scene, and the next composition asks again. Once a frame is composed, the
 sender asks again only after the scene's shape (layers, placement, size and
@@ -890,7 +976,7 @@ host-testable controller in `android/power/droidloom-power` turns sessions into
 
 | Event | Floor |
 | --- | --- |
-| Session opened, CPU_LOAD_RESET | At least the baseline, just above the smallest tier |
+| Session opened, CPU_LOAD_RESET | At least the baseline: just above the little tier, or half the ceiling without one |
 | Work over its target | Raised by half the overrun's fraction of the target, 16 to 256 units |
 | Work under 70% of its target | Decays by 4 units per report |
 | CPU_LOAD_UP / CPU_LOAD_DOWN | Plus or minus 128 |
@@ -904,7 +990,9 @@ The ceiling is 80% of the largest capacity tier with at least two CPUs:
 schedutil then runs that tier at its highest frequency. A higher floor would
 push both of an application's frame threads onto a single prime CPU. On the
 Moto (capacities 364/829/1024) baseline, interaction and ceiling are 428, 545
-and 663. A thread in several sessions takes the highest of their floors.
+and 663. A tier is little only under half the largest capacity: on SM8850
+(762/1024) there is none, and the bounds are 409, 614 and 819. A thread in
+several sessions takes the highest of their floors.
 Real-time threads never go below the kernel's RT default.
 
 Mesa's gallium driver queue (`<process>:gdrvN`) performs the driver half of
@@ -915,13 +1003,22 @@ session has a floor. This is the only thread-name match.
 
 The service runs as `system` with `CAP_SYS_NICE` and `readproc`, and accepts
 sessions only from root or `system` callers, which have validated the threads.
-It works because the development cell has no user namespace, so Android's
-`CAP_SYS_NICE` is the host's. The production UID map will need a host-side
-actuator behind the same `Actuator` trait. The service advertises no message
+droidloomd gives Denial's floors to the same app threads (a window's package
+floor while the user interacts, and each game thread's floor from the cycles
+of its frames), and a thread has one floor. So droidloomd connects to the
+service's `droidloom-power` socket in the cell, and the service hands it
+every floor there instead of writing it: one record per floor, the floor as
+4 little-endian bytes and a pidfd that names the thread across the pid
+namespaces (`PIDFD_THREAD`, Linux 6.9). droidloomd gives each thread the
+largest floor asked. A new connection gets every floor in place; when the
+service goes away, droidloomd takes its floors back. Without droidloomd, or
+on a kernel without thread pidfds, the service writes floors itself, which
+works because the development cell has no user namespace, so Android's
+`CAP_SYS_NICE` is the host's. The service advertises no message
 queue channel, CPU/GPU headroom or composition data, and returns a channel
 without an event flag, which HintManagerService treats as "Binder reports".
-`dumpsys android.hardware.power.IPower/default` prints sessions, floors and
-the applied clamps.
+`dumpsys android.hardware.power.IPower/default` prints sessions, floors,
+the applied clamps and whether droidloomd gives them.
 
 ### Implementation validation on Moto
 
@@ -1141,7 +1238,8 @@ this works on any host kernel.
   V5 service. It joins that access point with the callbacks wpa_supplicant
   sends for an open network and reports any other network as not found.
 - The supervisor answers DHCP on the host end of the link with the cell's one
-  lease, 10.177.0.2/30, gateway 10.177.0.1, resolvers 1.1.1.1 and 8.8.8.8. It
+  lease, 10.177.0.2/30, gateway 10.177.0.1, the host network's resolvers, then
+  1.1.1.1 and 8.8.8.8. It
   uses a packet socket, below netfilter, so the cell's input rule stays closed.
 - There is no Wi-Fi vendor HAL. The framework runs without one, as it does on
   devices whose driver has no vendor extensions.

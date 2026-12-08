@@ -376,6 +376,7 @@ pub fn assemble_artifacts(
             "vendor/bin/hw/android.hardware.graphics.composer3-service.droidloom",
             "bin/android.hardware.graphics.composer3-service.droidloom",
         ),
+        ("system/bin/installd", "bin/installd"),
         ("system/framework/services.jar", "framework/services.jar"),
         (
             "system/app/DroidloomIME/DroidloomIME.apk",
@@ -441,6 +442,7 @@ pub fn assemble_artifacts(
         "libbinder.so",
         "libmeminfo.so",
         "libinputflinger.so",
+        "libgui.so",
         "libaudiobase.so",
         "libEGL.so",
         "libEGL_angle.so",
@@ -500,6 +502,7 @@ pub fn assemble_artifacts(
         ),
         ("packaging/ime/setup", "ime/setup"),
         ("packaging/home/setup", "ime/home-setup"),
+        ("packaging/location/setup", "ime/location-setup"),
         (
             "android/framework/droidloom-home/droidloom-home.rc",
             "ime/droidloom-home.rc",
