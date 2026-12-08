@@ -127,6 +127,14 @@ completes to match a bootloader picture a cell does not have. Android reports
 every override as a window's, and SystemUI gives a window's level to the host's
 backlight, so the host's screen flashed to that default at each start.
 
+`0013-droidloom-no-background-network-restriction.patch` keeps an app's network
+when its process goes to the background. NetworkPolicyManagerService otherwise
+always enables the `BACKGROUND` firewall chain, which blocks any app at
+`TOP_SLEEPING` or lower that is on no power allowlist, charging or not, and
+ConnectivityService destroys its sockets. The host owns power in a cell: a
+sleeping host freezes Android whole. The chain stays off and an app's background
+state is no blocked reason; app standby and data saver keep their rules.
+
 `DroidloomCredential` gives Android user 0 a random 32-character password that
 nobody types. The lifecycle daemon keeps it beside the cell's storage on the
 host, readable by root alone, and gives it to system_server at each start

@@ -1,0 +1,54 @@
+From: EvilBorsch <44337169+EvilBorsch@users.noreply.github.com>
+Subject: [PATCH] net: no background network restriction in Droidloom cells
+
+Baseline: frameworks/base 94b4c163b7dfe5ce3607f7bb8456f9573f7de57d.
+
+NetworkPolicyManagerService always enables the BACKGROUND firewall chain
+and blocks every app whose process state is TOP_SLEEPING or lower
+(cached) and that is on no power allowlist, charging or not and Doze or
+not; ConnectivityService then destroys its sockets. Telegram without
+Google's push service lost its own connection about two minutes after
+its window was minimized, once its process went cached.
+
+In a cell the host owns power: a sleeping host freezes Android whole,
+and Doze is already off for the same reason. Droidloom cells neither
+enable the chain nor count an app's background state as a reason to
+block its network, so ConnectivityService (which on V and later reads
+the blocked reasons from the BPF maps) and NetworkPolicyManager agree
+that the app is not blocked. App standby, Doze, battery saver and data
+saver keep their own rules. The read-only Droidloom product marker
+confines this to Droidloom cells.
+diff --git a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
+--- a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
++++ b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
+@@ -539,6 +539,12 @@
+      */
+     private boolean mUseDifferentDelaysForBackgroundChain;
+ 
++    // Признак ячейки Droidloom: питанием управляет хост (во сне хост замораживает
++    // Android целиком), поэтому фоновая цепочка файрвола и блокировка сети за фон
++    // не должны отбирать сеть у приложений (FIREWALL_CHAIN_BACKGROUND).
++    private static final boolean DROIDLOOM = SystemProperties.getBoolean(
++            "ro.vendor.droidloom.surfaceflinger_tasks", false);
++
+     /**
+      * Core uids and apps without the internet permission will not have any firewall rules applied
+      * to them.
+@@ -1151,7 +1157,7 @@
+                         writePolicyAL();
+                     }
+ 
+-                    enableFirewallChainUL(FIREWALL_CHAIN_BACKGROUND, true);
++                    enableFirewallChainUL(FIREWALL_CHAIN_BACKGROUND, !DROIDLOOM);
+                     setRestrictBackgroundUL(mLoadedRestrictBackground, "init_service");
+                     updateRulesForGlobalChangeAL(false);
+                     updateNotificationsNL();
+@@ -5838,7 +5844,7 @@
+             newBlockedReasons |= (mLowPowerStandbyActive ? BLOCKED_REASON_LOW_POWER_STANDBY : 0);
+             newBlockedReasons |= (isUidIdle ? BLOCKED_REASON_APP_STANDBY : 0);
+             newBlockedReasons |= (uidBlockedState.blockedReasons & BLOCKED_REASON_RESTRICTED_MODE);
+-            newBlockedReasons |= BLOCKED_REASON_APP_BACKGROUND;
++            newBlockedReasons |= DROIDLOOM ? 0 : BLOCKED_REASON_APP_BACKGROUND;
+ 
+             newAllowedReasons |= (isSystem(uid) ? ALLOWED_REASON_SYSTEM : 0);
+             newAllowedReasons |= (isForeground ? ALLOWED_REASON_FOREGROUND : 0);
