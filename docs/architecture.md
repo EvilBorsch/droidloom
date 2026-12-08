@@ -396,16 +396,17 @@ reloads its cached mode period. Disabled clocks remain disabled.
 The same output picks the task's density. The presenter reads
 `$XDG_CONFIG_HOME/droidloom/density-v1.json`, which gives dots per inch per unit
 of output scale: `dpiPerScale` for every output and `outputs` by connector name
-for one. A task on an output of scale 1.5 with 230 per scale gets 345 dpi, so
+for one. A task on an output of scale 1.5 with 160 per scale gets 240 dpi, so
 its contents keep their logical size on every screen. The private protocol
 carries it as `Density` (minor 11, capability `TASK_DENSITY`), sent before the
 configure it belongs to; the framework sets it as the task's requested
 `densityDpi` override, or drops the override for 0. An override equal to the
 display's density stays, so the task keeps it when the display's changes. The
 file is watched, so a change reaches open windows at once.
-Without it, a task gets 230 per unit of scale. `droidloomctl dpi` writes
-`dpiPerScale`, creating the file when missing, and resets Android's font
-scale.
+Without it, a task gets 160 per unit of scale: one dp is one logical pixel of
+the host, so Android apps match GTK and the shell at every scale.
+`droidloomctl dpi` writes `dpiPerScale`, creating the file when missing, and
+resets Android's font scale.
 
 Android's display takes the density of the largest output, the one the
 bootstrap canvas is: the presenter sends it on the bootstrap display's object,
