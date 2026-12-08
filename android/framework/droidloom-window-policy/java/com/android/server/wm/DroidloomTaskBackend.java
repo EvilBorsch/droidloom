@@ -557,6 +557,11 @@ final class DroidloomTaskBackend {
      * A minimized host window stops its task, like leaving an app on a phone:
      * activities pause and stop, and stay stopped even if Android reorders tasks.
      * Restoring makes the task visible again; host focus brings it to the front.
+     *
+     * При скрытии видимой задачи Android опускает её назад, за home, чтобы home
+     * перекрыл её. Если окно возвращают без фокуса хоста (например, второе окно
+     * Split View), задача оставалась бы остановленной за home; поэтому при показе
+     * поднимаем её сразу над home, ниже всех остальных задач.
      */
     private void setHostHidden(Task task, boolean hidden) {
         final int flag = TaskFragment.FLAG_FORCE_HIDDEN_FOR_TASK_ORG;
@@ -573,6 +578,13 @@ final class DroidloomTaskBackend {
         }
         chain.collect(task);
         task.setForceHidden(flag, hidden);
+        final Task root = task.getRootTask();
+        final TaskDisplayArea area = root.getDisplayArea();
+        final int home = area.mChildren.indexOf(area.getRootHomeTask());
+        if (!hidden && area.mChildren.indexOf(root) < home) {
+            // Сначала извлекается из списка, поэтому попадает на позицию сразу над home.
+            area.positionChildAt(home, root, false /* includingParents */);
+        }
         if (transition != null) {
             transitions.requestStartTransition(transition, task, null /* remote */, null /* display */);
         }
